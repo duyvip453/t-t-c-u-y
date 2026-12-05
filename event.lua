@@ -469,9 +469,22 @@ end
 
 -- ============================================================================
 -- [MS-MOVE] Một chủ vị trí; không trả nhân vật đã chết/đổi plot hoặc tự đi nơi khác.
-local function wantsPad()
+-- [MS-STOCK-GATE] Chỉ chờ box 9 khi các box 2–8 thực sự đã khóa.
+-- Kiểm tra kho hiện tại; hết box 9 thì rời pad, chờ đợt tiếp theo.
+local function stockReady(c)
+    for rung=2,8 do
+        if not c.api.definitions.BoxLocked(c.own.BoxLocks,rung) then return true end
+    end
+    if c.api.definitions.BoxLocked(c.own.BoxLocks,9) then return false end
+    local id=c.api.boxes.Box(9).Id
+    for _,item in pairs(inventory(c.data,"Lootbox")) do
+        if item.id==id and not item._lk and (item._am or 1)>0 then return true end
+    end
+    return false
+end
+local function wantsPad(c)
     if rainbow.busy then return false end
-    return enabled("EventStoreFastFarm") and enabled("EventStoreAutoStock")
+    return enabled("EventStoreFastFarm") and enabled("EventStoreAutoStock") and stockReady(c)
 end
 local function nativeMatches(c)
     local a=c.api.autoFarm
@@ -481,7 +494,7 @@ local function nativeMatches(c)
     return start~=nil and landing~=nil and (start-landing.Position).Magnitude<=80
 end
 local function padHome(c)
-    if wantsPad() and nativeMatches(c) then return partSpot(c.model:FindFirstChild("StockPad")) end
+    if wantsPad(c) and nativeMatches(c) then return partSpot(c.model:FindFirstChild("StockPad")) end
 end
 local function releaseNativeFarm()
     local a=nativeFarm.commands
@@ -624,7 +637,7 @@ local function dispatch(c,flag,p,send,check,spot,forceNear,channel)
     local owned
     -- FastFarm + Stock owns the pad. Background operations may try remotely,
     -- but a remembered proximity error must not drag the player off the pad.
-    if (forceNear or controller.near[p.kind]) and not wantsPad() then
+    if (forceNear or controller.near[p.kind]) and not wantsPad(c) then
         local ok=approach(c,flag,spot)
         owned=lease
         if not ok then releaseLease(owned);return false end
@@ -830,7 +843,7 @@ local function unlockStockStep(c)
 end
 -- [MS-PAD-FARM] Ghi nhớ farm ở khu đánh, sau đó ở pad để stock liên tục.
 local function parkFarmOnPad(c)
-    if not wantsPad() then return nil end
+    if not wantsPad(c) then return nil end
     if nativeFarm.owned and nativeFarm.scope~=c.scope then releaseNativeFarm() end
     local a=c.api.autoFarm
     if not nativeMatches(c) then
@@ -856,7 +869,7 @@ local function parkFarmOnPad(c)
             else report("autofarm","Game chưa bật được auto farm tại shop; chờ thử lại.") end
         end
         if owned then releaseLease(owned) end
-        if not wantsPad() then releaseNativeFarm();return true end
+        if not wantsPad(c) then releaseNativeFarm();return true end
         if not nativeMatches(c) then return nil end
     end
     report("autofarm",nil)
@@ -877,9 +890,10 @@ local function stockStep(c)
     local flag="EventStoreAutoStock"
     if not enabled(flag) then return false end
     if unlockStockStep(c) then return true end
+    if not stockReady(c) then return false end
     local parked=parkFarmOnPad(c)
     if parked~=nil then return parked end
-    if wantsPad() then return true end
+    if wantsPad(c) then return true end
     if enabled("EventStoreAutoCombine") and combineChoice(c) then return false end
     if c.api.pad.BoothFull() or os.clock()<(controller.nextStock or 0) then return false end
     local count=0
@@ -894,7 +908,7 @@ local function stockStep(c)
     local deadline=os.clock()+3
     while valid(c,flag) and os.clock()<deadline and not c.api.pad.BoothFull() do
         local fresh=context()
-        if not fresh or fresh.plot~=c.plot then break end
+        if not fresh or fresh.plot~=c.plot or not stockReady(fresh) then break end
         if enabled("EventStoreAutoCombine") and combineChoice(fresh) then break end
         task.wait(0.2)
     end
@@ -989,7 +1003,7 @@ local function merchantStep(c)
     end
     local shelf=controller.offers and controller.offers.MysteryStoreDecorMerchant
     if not shelf then
-        if wantsPad() then
+        if wantsPad(c) then
             controller.nextOffers=os.clock()+15
             report("merchant","Chưa có danh sách hàng; giữ nguyên vị trí pad booth, không đi tới quầy.")
             return false
@@ -1466,13 +1480,19 @@ local function mainStep(c)
     if rainbowStep(c)then return end
     trimCooldowns()
     if waiting("main",c) or lease then return end
+    -- Áp khóa trước khi quyết định vào pad, tránh bán trong lúc khóa chưa xác nhận.
+    if unlockStockStep(c) then return end
+    if enabled("EventStoreAutoStock") and not stockReady(c) and c.api.pad.OnPad() then
+        padContext=c
+        leaveOwnedPad()
+    end
     -- Establish native farming once, then park before independent operations.
     -- Only plot changes / disabled native farming require another setup visit.
-    if wantsPad() and (not nativeMatches(c) or not c.api.pad.OnPad()) then
+    if wantsPad(c) and (not nativeMatches(c) or not c.api.pad.OnPad()) then
         parkFarmOnPad(c)
         return
     end
-    if unlockStockStep(c) or levelStep(c) or registerStep(c) or decorStep(c) or combineStep(c) or merchantStep(c) or stockStep(c) then return end
+    if levelStep(c) or registerStep(c) or decorStep(c) or combineStep(c) or merchantStep(c) or stockStep(c) then return end
     if enabled("EventStoreFastFarm") and not lease and not c.api.pad.OnPad() then
         local landing=c.api.base.ZoneLanding(c.plot)
         if landing and (c.root.Position-landing.Position).Magnitude>12 then
