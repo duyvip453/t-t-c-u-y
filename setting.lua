@@ -398,7 +398,6 @@ local enchantWanted = {}
 local enchantRevision = 0
 local appliedEnchantRevision
 local enchantJob
-local enchantPauses={}
 
 -- Đọc UID đang trang bị ở một slot enchant.
 local function equippedAt(data, slot)
@@ -455,7 +454,6 @@ end
 
 -- Xuất tính năng trang bị theo danh sách Add Enchant.
 features.AutoEquipEnchant = {
-    setPause=function(owner,on)enchantPauses[owner]=on and true or nil end,
     configureCatalog = function(values, resolve)
         local _, labels, byName = resolve(dir, "Enchant", values)
         enchantOrder, enchantRules, resolveCatalog = labels, byName, resolve
@@ -488,7 +486,6 @@ features.AutoEquipEnchant = {
 
         -- Đồng bộ bộ enchant đang đeo với danh sách yêu cầu.
         local function step()
-            if next(enchantPauses)then return end
             local data = save.Get()
             if not data then return end
             -- Mỗi request chờ data xác nhận tối đa 3s trước khi thao tác tiếp.
