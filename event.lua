@@ -1498,6 +1498,9 @@ local function mainStep(c)
         padContext=c
         leaveOwnedPad()
     end
+    -- Chỉ khóa đủ 2–8 mới ưu tiên box 9; chờ xác nhận tác vụ không giữ chân bán.
+    -- Lease đang di chuyển vẫn phải hoàn tất để không có hai chủ vị trí.
+    if not lease and enabled("EventStoreAutoStock") and topSellerLocks(c) and stockReady(c) and stockStep(c) then return end
     if waiting("main",c) or lease then return end
     -- Áp khóa trước khi quyết định vào pad, tránh bán trong lúc khóa chưa xác nhận.
     if unlockStockStep(c) then return end
@@ -1507,8 +1510,6 @@ local function mainStep(c)
         parkFarmOnPad(c)
         return
     end
-    -- Có box 9 thì ưu tiên bán trước ghép, kể cả không bật Fast Farm.
-    if enabled("EventStoreAutoStock") and topSellerLocks(c) and stockReady(c) and stockStep(c) then return end
     if levelStep(c) or registerStep(c) or decorStep(c) or combineStep(c) or merchantStep(c) or stockStep(c) then return end
     if enabled("EventStoreFastFarm") and not lease and not c.api.pad.OnPad() then
         local landing=c.api.base.ZoneLanding(c.plot)
