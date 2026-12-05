@@ -1,16 +1,16 @@
 -- duyvip453/t-t-c-u-y: local UI1.lua -> GitHub UI.lua.
 -- Launcher: getgenv().DuyDuyConfig = {toggles={EventStoreFastFarm=true}}
 -- Sau khi nạp: getgenv().DuyDuyUI:Set("EventStoreFastFarm",true/false)
--- Config độc lập: duy duy/<UserId>/duy duy.json.
+-- Mỗi lần chạy chỉ áp launcher hiện tại và mặc định; không đọc/ghi config cũ.
 -- MỤC LỤC (Ctrl+F theo mã):
--- UI-00 Khởi chạy | UI-01 Registry | UI-02 Đọc/ghi config | UI-03 Tải event
--- UI-04 Runtime/auto-save/cleanup | UI-05 Mẫu native | UI-06 Hàm style
+-- UI-00 Khởi chạy | UI-01 Registry | UI-02 Dịch vụ | UI-03 Tải event
+-- UI-04 Runtime/cleanup | UI-05 Mẫu native | UI-06 Hàm style
 -- UI-07 Khung/resize | UI-08 Logo | UI-09 Cuộn chung | UI-10 Thông tin
 -- UI-11 Inventory | UI-12 Bố cục chức năng | UI-13 Hàm tạo nút
 -- UI-14 Áp config lúc mở | UI-15 KHAI BÁO NÚT | UI-16 Khởi tạo có cleanup
 -- UI-STATS-INFO1/INFO2/PETS: render ba vùng; UI-STATS-WORKER: cập nhật/dọn.
--- Tìm lỗi: không lưu -> UI-02/UI-04; sai bố cục -> UI-06..UI-12;
--- bấm không chạy -> UI-13 rồi logic AF-* trong event 1.lua.
+-- Tìm lỗi: cấu hình -> UI-14; sai bố cục -> UI-06..UI-12;
+-- bấm không chạy -> UI-13 rồi logic MS-* trong event 1.lua.
 -- ============================================================================
 -- [UI-00] KHỞI CHẠY / NHẬN CẤU HÌNH NGOÀI
 local state = ...
@@ -167,42 +167,10 @@ end)()
 -- 2. CONFIG / MODULE / LIFECYCLE — phần ổn định, ít cần sửa.
 -- [UI-01] END REGISTRY
 -- ============================================================================
--- [UI-02] CONFIG — đường dẫn, đọc JSON và ghi JSON; không chạy tính năng
+-- [UI-02] SERVICES — không đọc/ghi cấu hình trên ổ đĩa.
 local http = game:GetService("HttpService")
 local players = game:GetService("Players")
 local player = players.LocalPlayer
-local configFolder = "duy duy/"..tostring(player.UserId)
-local configPath = configFolder.."/duy duy.json"
-local disk = state and state.configIO or {
-    read=readfile, write=writefile, exists=isfile, mkdir=makefolder,
-}
-local function loadConfig()
-    if type(disk.read)~="function" or type(disk.exists)~="function" then return {} end
-    local ok, result = pcall(function()
-        if not disk.exists(configPath) then return {} end
-        local data = http:JSONDecode(disk.read(configPath))
-        assert(type(data)=="table" and data.version==1 and type(data.controls)=="table")
-        if type(data.modes)=="table" and type(data.modes.event)=="table" then return data.modes.event end
-        return data.controls
-    end)
-    if not ok then warn("[Duy Duy] Cannot read saved config; using defaults."); return {} end
-    return result
-end
-local function writeConfig(values)
-    if type(disk.write)~="function" then
-        warn("[Duy Duy] Executor does not support config saving.")
-        return false
-    end
-    local ok = pcall(function()
-        if type(disk.mkdir)=="function" then
-            pcall(disk.mkdir,"duy duy")
-            pcall(disk.mkdir,configFolder)
-        end
-        disk.write(configPath,http:JSONEncode({version=1,controls=values}))
-    end)
-    if not ok then warn("[Duy Duy] Cannot write config file.") end
-    return ok
-end
 -- [UI-03] LOAD MODULES — chỉ tải/biên dịch file, không kiểm marker/phiên bản.
 -- Tải đủ hai module trước khi dừng phiên cũ hoặc khởi tạo chức năng mới.
 local resolvedModuleBase
@@ -248,14 +216,11 @@ if eventContext.startedAt==nil then eventContext.startedAt=scriptStartedAt end
 local features=featureChunk(eventContext)
 assert(type(features)=="table" and type(features.Stop)=="function" and type(features.Statistics)=="table",
     "event.lua must return features, Stop and Statistics")
--- [UI-04] RUNTIME — thay bản cũ, auto-save, API và dọn UI/worker khi đóng
-local savedControls = loadConfig()
+-- [UI-04] RUNTIME — thay bản cũ, API và dọn UI/worker khi đóng
 -- Bỏ qua control của bản rank đã tách riêng và các nút đã nghỉ.
-local retiredControls={AutoFarm=true,AutoRank=true,AutoRebirth=true,RankMastery99=true,CloseUI=true}
+local retiredControls={AutoFarm=true,AutoRank=true,AutoRebirth=true,RankMastery99=true,CloseUI=true,EventStoreRainbowUseChestBreaker=true}
 local registry = createRegistry(nil)
 local connections, registered = {}, {}
-local restoring = true
-local saveJob
 local statsJob
 local gui = Instance.new("ScreenGui")
 gui.Name = "DuyDuyAdminCommand"
@@ -264,7 +229,7 @@ gui.IgnoreGuiInset = true
 gui.ScreenInsets = Enum.ScreenInsets.None
 gui.DisplayOrder = 1500
 gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-local controller = {gui=gui,registry=registry,configPath=configPath,stopped=false}
+local controller = {gui=gui,registry=registry,stopped=false}
 controller.boostReaderVersion="boost-ui-3"
 local settings
 
@@ -283,31 +248,15 @@ local function configureBackground(registerBackground)
     features.EventStoreSettings.configure(launchConfig.eventStore)
 end
 
-local function cancelSave()
-    if saveJob then pcall(task.cancel,saveJob); saveJob=nil end
-end
-local function saveNow()
-    cancelSave()
-    return writeConfig(registry:Snapshot())
-end
-local function scheduleSave()
-    if restoring or controller.stopped then return end
-    cancelSave()
-    saveJob = task.delay(0.35,function()
-        saveJob=nil
-        if not controller.stopped then writeConfig(registry:Snapshot()) end
-    end)
-end
 local originalSet = registry.Set
 function registry:Set(id,value)
     assert(not controller.stopped,"Duy Duy UI has stopped")
-    local result = originalSet(self,id,value)
-    scheduleSave()
-    return result
+    return originalSet(self,id,value)
 end
+-- Giữ API Save cũ cho launcher; chỉ trả snapshot, không lưu ra ổ đĩa.
 function registry:Save()
     assert(not controller.stopped,"Duy Duy UI has stopped")
-    return saveNow()
+    return self:Snapshot()
 end
 local function stop()
     if controller.stopped then return end
@@ -317,8 +266,6 @@ local function stop()
     if settings then pcall(settings.Stop) end
     local ok = pcall(features.Stop)
     if not ok then warn("[Duy Duy] Feature cleanup failed.") end
-    -- Giữ lựa chọn đã lưu; dừng worker không phải là người dùng tắt toggle.
-    if not restoring then saveNow() else cancelSave() end
     for _,connection in ipairs(connections) do connection:Disconnect() end
     table.clear(connections)
     for _,id in ipairs(registered) do registry:Unregister(id) end
@@ -987,7 +934,7 @@ local function registerBackground(id,feature)
   {name=id,tab="Background"})
  registered[#registered+1]=id
 end
--- [UI-14] STARTUP CONFIG — gộp saved/launcher trước khi kích hoạt nút
+-- [UI-14] STARTUP CONFIG — mặc định mới + launcher hiện tại, không phục hồi phiên cũ
 local function finish()
     -- Chụp baseline trước khi áp cấu hình bật tính năng.
     local captured, captureProblem=pcall(features.Statistics.Start)
@@ -998,10 +945,6 @@ local function finish()
     for _,entry in ipairs(registry:List()) do
         known[entry.id] = entry.type
         if features[entry.id]and features[entry.id].default~=nil then merged[entry.id]=features[entry.id].default end
-        local value = savedControls[entry.id]
-        if entry.type~="button" and value~=nil then
-            if entry.type~="toggle" or type(value)=="boolean" then merged[entry.id]=value end
-        end
     end
     local ok, problem = pcall(function()
         for _,key in ipairs({"controls","toggles","flags"}) do
@@ -1036,11 +979,9 @@ local function finish()
     end)
     if not ok then stop(); error(problem) end
     if controller.stopped then return controller end
-    restoring = false
     registry.ready = true
     gui.Parent = pg
     resize()
-    saveNow()
     startStatistics()
     return controller
 end
@@ -1053,7 +994,6 @@ configureBackground(registerBackground)
 -- EVENT STORE
 createToggle("EventStoreFastFarm","Event Fast Farm")
 createToggle("EventStoreAutoRainbowChest","Auto Rainbow Chest")
-createToggle("EventStoreRainbowUseChestBreaker","Use Chest Breaker")
 createToggle("EventStoreAutoRegister","Auto Upgrade Register")
 createToggle("EventStoreAutoLevel","Auto Upgrade House")
 createToggle("EventStoreAutoDecor","Auto Place Best Decor")
@@ -1067,7 +1007,7 @@ createToggle("EventStoreAutoCombine","Auto Combine Boxes")
 createToggle("EventStoreOptimize","Optimize Event")
 
 
--- Hoàn tất: đọc config đã lưu, áp launcher, hiện giao diện và tự lưu.
+-- Hoàn tất: áp launcher hiện tại và hiện giao diện.
 return finish()
 end
 
