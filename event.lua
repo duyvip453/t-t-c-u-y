@@ -477,10 +477,14 @@ end
 -- [MS-MOVE] Một chủ vị trí; không trả nhân vật đã chết/đổi plot hoặc tự đi nơi khác.
 -- [MS-STOCK-GATE] Chỉ chờ box 9 khi các box 2–8 thực sự đã khóa.
 -- Kiểm tra kho hiện tại; hết box 9 thì rời pad, chờ đợt tiếp theo.
-local function stockReady(c)
+local function topSellerLocks(c)
     for rung=2,8 do
-        if not c.api.definitions.BoxLocked(c.own.BoxLocks,rung) then return true end
+        if not c.api.definitions.BoxLocked(c.own.BoxLocks,rung) then return false end
     end
+    return true
+end
+local function stockReady(c)
+    if not topSellerLocks(c) then return true end
     if c.api.definitions.BoxLocked(c.own.BoxLocks,9) then return false end
     local id=c.api.boxes.Box(9).Id
     for _,item in pairs(inventory(c.data,"Lootbox")) do
@@ -834,8 +838,12 @@ local function unlockStockStep(c)
     local autoStock=enabled("EventStoreAutoStock")
     if not autoStock and not autoLock then return false end
     local flag=autoLock and "EventStoreAutoLockBoxes"or "EventStoreAutoStock"
+    -- Khóa tay 2–8 là chế độ chờ box 9; Auto Stock không được tự mở lại.
+    -- Auto Lock bật vẫn đồng bộ theo danh sách người dùng chọn.
+    local preserveTop=not autoLock and topSellerLocks(c)
     for rung=c.api.definitions.LOCKABLE_FROM,c.api.boxes.Count() do
         local id=c.api.boxes.Box(rung).Id
+        if preserveTop and rung>=2 and rung<=8 then continue end
         local locked=autoLock and selectedBoxLocks[id]==true or false
         if not locked and not autoStock and not managedBoxLocks[id]then continue end
         if c.api.definitions.BoxLocked(c.own.BoxLocks,rung)~=locked then
@@ -900,7 +908,7 @@ local function stockStep(c)
     local parked=parkFarmOnPad(c)
     if parked~=nil then return parked end
     if wantsPad(c) then return true end
-    if enabled("EventStoreAutoCombine") and combineChoice(c) then return false end
+    if not topSellerLocks(c) and enabled("EventStoreAutoCombine") and combineChoice(c) then return false end
     if c.api.pad.BoothFull() or os.clock()<(controller.nextStock or 0) then return false end
     local count=0
     for _,item in pairs(inventory(c.data,"Lootbox")) do
@@ -915,7 +923,7 @@ local function stockStep(c)
     while valid(c,flag) and os.clock()<deadline and not c.api.pad.BoothFull() do
         local fresh=context()
         if not fresh or fresh.plot~=c.plot or not stockReady(fresh) then break end
-        if enabled("EventStoreAutoCombine") and combineChoice(fresh) then break end
+        if not topSellerLocks(fresh) and enabled("EventStoreAutoCombine") and combineChoice(fresh) then break end
         task.wait(0.2)
     end
     releaseLease(owned)
@@ -1485,19 +1493,22 @@ end
 local function mainStep(c)
     if rainbowStep(c)then return end
     trimCooldowns()
-    if waiting("main",c) or lease then return end
-    -- Áp khóa trước khi quyết định vào pad, tránh bán trong lúc khóa chưa xác nhận.
-    if unlockStockStep(c) then return end
-    if enabled("EventStoreAutoStock") and not stockReady(c) and c.api.pad.OnPad() then
+    -- Rời pad ngay khi hết box 9; không chờ xác nhận tác vụ nền tới 12 giây.
+    if not lease and enabled("EventStoreAutoStock") and not stockReady(c) and c.api.pad.OnPad() then
         padContext=c
         leaveOwnedPad()
     end
+    if waiting("main",c) or lease then return end
+    -- Áp khóa trước khi quyết định vào pad, tránh bán trong lúc khóa chưa xác nhận.
+    if unlockStockStep(c) then return end
     -- Establish native farming once, then park before independent operations.
     -- Only plot changes / disabled native farming require another setup visit.
     if wantsPad(c) and (not nativeMatches(c) or not c.api.pad.OnPad()) then
         parkFarmOnPad(c)
         return
     end
+    -- Có box 9 thì ưu tiên bán trước ghép, kể cả không bật Fast Farm.
+    if enabled("EventStoreAutoStock") and topSellerLocks(c) and stockReady(c) and stockStep(c) then return end
     if levelStep(c) or registerStep(c) or decorStep(c) or combineStep(c) or merchantStep(c) or stockStep(c) then return end
     if enabled("EventStoreFastFarm") and not lease and not c.api.pad.OnPad() then
         local landing=c.api.base.ZoneLanding(c.plot)
