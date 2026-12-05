@@ -26,6 +26,7 @@ local function statsDependencies()
         upgrades=require(lib.Client.EventUpgradeCmds),
         storeButtons=require(lib.Util.MysteryStoreButtons),
         leaderboard=require(lib.Client.LeaderboardCmds),
+        storeBoard2=lib.Util:FindFirstChild("MysteryStoreBoard2") and require(lib.Util.MysteryStoreBoard2),
         storeDecor=require(lib.Util.MysteryStoreDecor),
     }
     return statsApi
@@ -257,18 +258,23 @@ local function readEventInfo(api,data,now)
             if type(id)=="string" then out.decorPercent+=api.storeDecor.Value(id) or 0 end
         end
     end
-    local board=api.leaderboard.Get("MysteryStoreSales")
+    -- U105 chuyển sang Top Tier Sellers; điểm và hạng phải cùng một board.
+    -- Không dùng điểm U104 khi board mới chưa tải, kể cả điểm mới bằng 0.
+    local boardDefs=api.storeBoard2
+    local boardId=boardDefs and boardDefs.BOARD_ID or "MysteryStoreSales"
+    local saveKey=boardDefs and boardDefs.SAVE_KEY or "SalePoints"
+    local board=api.leaderboard.Get(boardId)
     local personal=board and board.LocalPlayer
     local own=data and data.InstanceVars and data.InstanceVars.MysteryStore
     local score=personal and personal.Score
-    local savedPoints=own and own.SalePoints
+    local savedPoints=own and own[saveKey]
     local useSave=validNumber(savedPoints)
     out.points=useSave and savedPoints or score
-    out.pointRate=eventRate("points",out.points,now,useSave and "sale-save" or "sale-board")
+    out.pointRate=eventRate("points",out.points,now,boardId..(useSave and ":save" or ":board"))
     local rank=personal and personal.GlobalRank
     if validNumber(rank) and rank>=0 and rank==math.floor(rank) then
         out.rank=rank
-        if rank>0 then out.rankRate=eventRate("rank",rank,now,"MysteryStoreSales") end
+        if rank>0 then out.rankRate=eventRate("rank",rank,now,boardId) end
     end
     local clan=own and own.ClanBoxPoints
     if type(clan)=="table" and type(clan.Earned)=="table" then
