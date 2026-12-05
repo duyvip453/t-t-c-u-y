@@ -1,6 +1,6 @@
 -- duyvip453/t-t-c-u-y: local UI1.lua -> GitHub UI.lua.
--- Launcher: getgenv().DuyDuyConfig = {toggles={EventStoreFastFarm=true}}
--- Sau khi nạp: getgenv().DuyDuyUI:Set("EventStoreFastFarm",true/false)
+-- Launcher: getgenv().DuyDuyConfig = {farm={fast=true},booth={sell=true}}
+-- Sau khi nạp: getgenv().DuyDuyUI:Set("farm.fast",true/false)
 -- Mỗi lần chạy chỉ áp launcher hiện tại và mặc định; không đọc/ghi config cũ.
 -- MỤC LỤC (Ctrl+F theo mã):
 -- UI-00 Khởi chạy | UI-01 Registry | UI-02 Dịch vụ | UI-03 Tải event
@@ -24,6 +24,58 @@ if type(launchConfig)~="table" then launchConfig = {} end
 local playMode=tostring(launchConfig.mode or DEFAULT_MODE):lower()
 assert(playMode=="normal" or playMode=="kaitun","mode must be normal or kaitun")
 launchConfig.mode=playMode
+-- [UI-CONFIG-GROUPS] Tên ngắn dùng cho launcher và DuyDuyUI:Set("nhóm.flag",value).
+-- Giữ ID nội bộ ổn định để launcher cũ vẫn hoạt động.
+local CONTROL_GROUPS = {
+    farm={fast="EventStoreFastFarm"},
+    register={upgrade="EventStoreAutoRegister"},
+    house={upgrade="EventStoreAutoLevel"},
+    decor={place="EventStoreAutoDecor",buy="EventStoreAutoMerchant"},
+    box={combine="EventStoreAutoCombine",autoLock="EventStoreAutoLockBoxes",locked="EventStoreLockedBoxes"},
+    booth={sell="EventStoreAutoStock"},
+    chest={rainbow="EventStoreAutoRainbowChest"},
+    gift={open="EventStoreAutoGift"},
+    boost={use="EventStoreAutoBoost"},
+    optimize={event="EventStoreOptimize"},
+}
+local groupedControls={}
+assert(launchConfig.eventStore==nil or type(launchConfig.eventStore)=="table","eventStore must be a table")
+local eventSettings=table.clone(launchConfig.eventStore or {})
+local extraFields={box={keep=true},boost={box=true,customer=true}}
+for group,fields in pairs(CONTROL_GROUPS) do
+    local values=launchConfig[group]
+    if values~=nil then
+        assert(type(values)=="table",group.." must be a table")
+        for key,value in pairs(values) do
+            local id=fields[key]
+            assert(id or (extraFields[group] and extraFields[group][key]),"Unknown config: "..group.."."..tostring(key))
+            if id then
+                if key=="locked" then assert(type(value)=="table","box.locked must be a list of box IDs")
+                else assert(type(value)=="boolean",group.."."..key.." requires true/false") end
+                groupedControls[id]=value
+            end
+        end
+    end
+end
+if launchConfig.box and launchConfig.box.keep~=nil then eventSettings.keepBoxes=launchConfig.box.keep end
+if launchConfig.boost then
+    local selected=table.clone(eventSettings.boosts or {})
+    for key,family in pairs({box="BoxDrops",customer="CustomerRarity"}) do
+        local value=launchConfig.boost[key]
+        if value~=nil then
+            assert(type(value)=="boolean","boost."..key.." requires true/false")
+            selected[family]=value
+        end
+    end
+    eventSettings.boosts=selected
+end
+if launchConfig.movement~=nil then
+    local move=launchConfig.movement
+    assert(type(move)=="table","movement must be a table")
+    for key in pairs(move) do assert(key=="mode" or key=="timeout","Unknown movement field: "..tostring(key)) end
+    if move.mode~=nil then eventSettings.movement=move.mode end
+    if move.timeout~=nil then eventSettings.walkTimeout=move.timeout end
+end
 local RAW_BASE = "https://raw.githubusercontent.com/duyvip453/t-t-c-u-y/main/"
 local moduleReload = "?reload="..tostring(os.time())
 
@@ -33,7 +85,7 @@ local createRegistry = (function()
 -- Registry chung cho bố cục UI và điều khiển từ launcher/script bên ngoài.
 return function(window)
     local api = { ready = false }
-    local records, order = {}, {}
+    local records, order, aliases = {}, {}, {}
     local function copy(value)
         if type(value) ~= "table" then return value end
         local result = {}
@@ -41,11 +93,12 @@ return function(window)
         return result
     end
     local function record(id)
+        id = aliases[id] or id
         return assert(records[id], "Không có control: " .. tostring(id))
     end
     -- Native game UI previews can register controls without creating a Rayfield tab.
     function api:Register(id, kind, control, callback, metadata)
-        assert(type(id) == "string" and not records[id], "Trùng/sai flag control: " .. tostring(id))
+        assert(type(id) == "string" and not records[id] and not aliases[id], "Trùng/sai flag control: " .. tostring(id))
         assert(kind == "toggle" or kind == "input" or kind == "dropdown" or kind == "button", "Loại control chưa hỗ trợ")
         metadata = metadata or {}
         records[id] = {kind=kind, control=control, callback=callback,
@@ -53,7 +106,19 @@ return function(window)
         order[#order+1] = id
         return control
     end
+    -- Alias chỉ đổi tên gọi, vẫn dùng đúng control/callback hiện có.
+    function api:Alias(alias, id)
+        assert(type(alias)=="string" and not records[alias] and not aliases[alias], "Trùng alias: "..tostring(alias))
+        id = aliases[id] or id
+        record(id)
+        aliases[alias] = id
+    end
+    function api:Resolve(id)
+        return aliases[id] or id
+    end
     function api:Unregister(id)
+        if aliases[id] then aliases[id]=nil; return end
+        for alias,target in pairs(aliases) do if target==id then aliases[alias]=nil end end
         if not records[id] then return end
         records[id] = nil
         local index = table.find(order, id)
@@ -105,7 +170,9 @@ return function(window)
         return result
     end
     function api:Apply(values, phase)
-        values = values or {}
+        local normalized = {}
+        for id,value in pairs(values or {}) do normalized[self:Resolve(id)] = value end
+        values = normalized
         -- Báo lỗi flag sai thay vì âm thầm bỏ qua.
         for id in pairs(values) do
             assert(record(id).kind ~= "button", "Đặt nút trong actions: " .. id)
@@ -162,6 +229,7 @@ return function(window)
     end
     return api
 end
+
 end)()
 
 -- 2. CONFIG / MODULE / LIFECYCLE — phần ổn định, ít cần sửa.
@@ -245,7 +313,7 @@ local function configureBackground(registerBackground)
      features[id]=assert(background[id],"Missing background feature: "..id)
      registerBackground(id,features[id])
     end
-    features.EventStoreSettings.configure(launchConfig.eventStore)
+    features.EventStoreSettings.configure(eventSettings)
 end
 
 local originalSet = registry.Set
@@ -963,11 +1031,13 @@ local function finish()
                 assert(type(values)=="table",key.." must be a table")
                 for id,value in pairs(values) do
                     if retiredControls[id] then continue end
+                    id=registry:Resolve(id)
                     assert(known[id] and known[id]~="button","Unknown config flag: "..tostring(id))
                     merged[id] = value
                 end
             end
         end
+        for id,value in pairs(groupedControls) do merged[id]=value end
         if playMode=="normal" then
             for id,kind in pairs(known) do
                 if kind=="toggle" and (settings.Defaults[id]==nil or id:find("Optimize",1,true)) then
@@ -978,7 +1048,7 @@ local function finish()
         registry:Apply(merged)
         local actions={}
         for _,action in ipairs(launchConfig.actions or {}) do
-            local id=type(action)=="table" and action.set
+            local id=type(action)=="table" and registry:Resolve(action.set)
             if playMode=="normal" and id and known[id]=="toggle"
                 and (settings.Defaults[id]==nil or id:find("Optimize",1,true)) then continue end
             if type(action)~="table" or not retiredControls[action.set or action.press] then
@@ -1016,6 +1086,11 @@ createToggle("EventStoreAutoMerchant","Auto Buy Decor")
 createToggle("EventStoreAutoCombine","Auto Combine Boxes")
 createToggle("EventStoreOptimize","Optimize Event")
 
+
+-- Alias đăng ký sau control: cùng registry, không thêm nút/worker trùng.
+for group,fields in pairs(CONTROL_GROUPS) do
+    for key,id in pairs(fields) do registry:Alias(group.."."..key,id) end
+end
 
 -- Hoàn tất: áp launcher hiện tại và hiện giao diện.
 return finish()
