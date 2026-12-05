@@ -1,174 +1,9 @@
 -- DUY_DUY_EVENT_MODULE_V1
 -- duyvip453: file local event 1.lua -> GitHub event.lua.
 -- Chỉ chứa logic tính năng, không dựng GUI/đọc config hoặc bật worker khi load.
--- MỤC LỤC: AF-01 API | AF-02 Dọn mục tiêu | AF-03 Chọn mục tiêu
--- AF-04 Lượt farm | AF-05 Dừng | AF-06 Callback toggle/worker.
--- ST-CORE: session/baseline | ST-INFO1: coin/slot/zone | ST-INFO2: pet/h, egg/h
--- ST-PETS: gộp pet, phân loại và chọn damage cao nhất. Không dựng GUI trong file này.
--- Mỗi chức năng mới có khối BEGIN/END và mã riêng; không trộn state/helper
--- của nó vào khối Auto Farm. GUI/config/auto-save luôn ở UI1.lua.
+-- ST-CORE / ST-INFO1 / ST-INFO2 / ST-PETS: dữ liệu bảng thống kê.
+-- MS-*: logic Mystery Store; UI/config nằm riêng trong UI1.lua.
 local features = {}
--- ============================================================================
--- [AUTO FARM] BEGIN — flag AutoFarm; toàn bộ helper/worker dưới đây thuộc nút này
-local player = game:GetService("Players").LocalPlayer
-local run
-
--- 1. API game chỉ nạp khi bật Auto Farm.
--- [AF-01] DEPENDENCIES — chỉ lấy API game khi bật
-local dependencies
-local function getDependencies()
-    if dependencies then return dependencies end
-    local library = game:GetService("ReplicatedStorage"):WaitForChild("Library",10)
-    assert(library,"Game Library is unavailable")
-    local client = library:WaitForChild("Client",10)
-    assert(client,"Game Client is unavailable")
-    local loaded = {
-        map = require(client.MapCmds),
-        playerPet = require(client.PlayerPet),
-        breakables = require(client.BreakableFrontend),
-        network = require(client.Network),
-        zoneParentType = require(library.Types.Breakables).ParentType.Zone,
-    }
-    dependencies = loaded
-    return loaded
-end
-
--- 2. Chỉ dọn mục tiêu do chính lượt Auto Farm này đã gán.
--- [AF-02] TARGET CLEANUP — dọn mục tiêu của lượt farm, không đổi config/UI
-local function clearTargets(state)
-    local api = dependencies
-    if api then
-        for _,pet in pairs(api.playerPet.GetByPlayer(player) or {}) do
-            local uid = pet.euid and state.assigned[pet.euid]
-            if uid and pet:GetTargetType()=="Breakable" and pet:GetTargetValue()==uid then
-                pet:ClearTarget()
-            end
-        end
-    end
-    table.clear(state.assigned)
-end
-
--- [AF-03] TARGET FILTER — chọn đúng zone, còn máu, đúng owner, được phép đánh
-local function getTargets(api, zone)
-    local things = workspace:FindFirstChild("__THINGS")
-    local folder = things and things:FindFirstChild("Breakables")
-    local targets = {}
-    if not folder then return targets end
-    for _,model in ipairs(folder:GetChildren()) do
-        if model:GetAttribute("ParentType")==api.zoneParentType
-            and model:GetAttribute("ParentID")==zone then
-            local uid = model:GetAttribute("BreakableUID")
-            local data = uid and api.breakables.Get(uid)
-            local owner = data and data.modifier and data.modifier.Owner
-            if data and type(data.health)=="number" and data.health>0
-                and not data.disableDamage and (not owner or owner==player.Name) then
-                targets[#targets+1] = {uid=uid, health=data.health}
-            end
-        end
-    end
-    table.sort(targets,function(a,b)
-        if a.health~=b.health then return a.health<b.health end
-        return tostring(a.uid)<tostring(b.uid)
-    end)
-    return targets
-end
-
--- 3. Một lượt farm, không đổi pet đang trang bị và không di chuyển nhân vật.
--- [AF-04] FARM STEP — kiểm vùng, chia pet, gửi bulk/tap và giới hạn tần suất
-local function step(state)
-    local api = getDependencies()
-    if not state.active or run~=state then return end
-    local character = player.Character
-    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-    local zone = humanoid and humanoid.Health>0 and api.map.IsInDottedBox()
-        and api.map.GetCurrentZone() or nil
-    if zone~=state.zone then
-        clearTargets(state)
-        state.zone = zone
-        state.nextSend = 0
-    end
-    if not zone then return end
-    local targets = getTargets(api,zone)
-    if #targets==0 then clearTargets(state); return end
-    local eligible, counts, assignments, idle = {}, {}, {}, {}
-    for _,target in ipairs(targets) do eligible[target.uid] = true end
-    for _,pet in pairs(api.playerPet.GetByPlayer(player) or {}) do
-        local id = pet.euid
-        if id then
-            local uid = state.assigned[id]
-            if uid and eligible[uid] then
-                assignments[id] = uid
-                counts[uid] = (counts[uid] or 0)+1
-            else
-                idle[#idle+1] = id
-            end
-        end
-    end
-    for _,id in ipairs(idle) do
-        local best = targets[1].uid
-        for _,target in ipairs(targets) do
-            if (counts[target.uid] or 0)<(counts[best] or 0) then best = target.uid end
-            if not counts[best] then break end
-        end
-        assignments[id] = best
-        counts[best] = (counts[best] or 0)+1
-    end
-    if not state.active or run~=state then return end
-    local changed = false
-    for id,uid in pairs(assignments) do
-        if state.assigned[id]~=uid then changed = true; break end
-    end
-    state.assigned = assignments
-    local now = os.clock()
-    if next(assignments) and (changed or now>=state.nextSend) then
-        api.network.Fire("Breakables_JoinPetBulk",assignments)
-        state.nextSend = now+1
-    end
-    if state.active and run==state then
-        api.network.UnreliableFire("Breakables_PlayerDealDamage",targets[1].uid)
-    end
-end
-
--- 4. Lifecycle: tắt/reload không để worker của lượt cũ tiếp tục gửi lệnh.
--- [AF-05] STOP — chặn worker cũ và trả mục tiêu; được UI1 gọi khi đóng/reload
-local function stop()
-    local previous = run
-    run = nil
-    if previous then
-        previous.active = false
-        local ok, problem = pcall(clearTargets,previous)
-        if not ok then warn("[Duy Duy / Auto Farm] Cleanup: "..tostring(problem)) end
-    end
-end
--- Khi thêm tính năng mới, Stop của module phải dừng cả worker mới đó.
-features.Stop = stop
-
--- 5. KHAI BÁO TÍNH NĂNG — thêm logic nút mới tại đây.
--- [AF-06] TOGGLE CALLBACK — bật/tắt và quản lý đúng một worker AutoFarm
-features.AutoFarm = {
-    duy = function(on)
-        assert(type(on)=="boolean","AutoFarm requires true/false")
-        if not on then stop(); return end
-        if run and run.active then return end
-        local state = {active=true,assigned={},nextSend=0}
-        run = state
-        task.defer(function()
-            local lastError
-            while state.active and run==state do
-                local ok, problem = pcall(step,state)
-                if not ok and tostring(problem)~=lastError then
-                    lastError = tostring(problem)
-                    warn("[Duy Duy / Auto Farm] "..lastError)
-                elseif ok then lastError = nil end
-                task.wait(ok and 0.25 or 2)
-            end
-        end)
-    end,
-}
-
--- [AUTO FARM] END
--- ============================================================================
-
 -- ============================================================================
 -- [ST-CORE] BEGIN — chỉ đọc dữ liệu/tính toán, không tạo GUI hoặc worker.
 do
@@ -496,6 +331,8 @@ local controller: any = {active=true,jobId=game.JobId,session=session,flags={},j
 environment.DuyDuy209MysteryStore = controller
 local dependencies
 local lease
+local rainbow={busy=false,nextSend=0}
+local selectedBoxLocks,managedBoxLocks={},{}
 local assigned = {}
 local nativeFarm={owned=false,nextAttempt=0}
 local workMetrics={targetScans=0,targetReads=0,bulkSends=0,taps=0,requests=0,rejected=0}
@@ -633,6 +470,7 @@ end
 -- ============================================================================
 -- [MS-MOVE] Một chủ vị trí; không trả nhân vật đã chết/đổi plot hoặc tự đi nơi khác.
 local function wantsPad()
+    if rainbow.busy then return false end
     return enabled("EventStoreFastFarm") and enabled("EventStoreAutoStock")
 end
 local function nativeMatches(c)
@@ -971,17 +809,22 @@ local function combineStep(c)
 end
 
 -- ============================================================================
--- [MS-STOCK] Luôn mở khóa bán; keepBoxes chỉ giới hạn ghép. Không sửa CanStock.
+-- [MS-STOCK] Lock được chọn ưu tiên hơn Auto Stock; keepBoxes chỉ giới hạn ghép.
 local function unlockStockStep(c)
-    local flag="EventStoreAutoStock"
-    if not enabled(flag) then return false end
+    local autoLock=enabled("EventStoreAutoLockBoxes")
+    local autoStock=enabled("EventStoreAutoStock")
+    if not autoStock and not autoLock then return false end
+    local flag=autoLock and "EventStoreAutoLockBoxes"or "EventStoreAutoStock"
     for rung=c.api.definitions.LOCKABLE_FROM,c.api.boxes.Count() do
-        local locked=false
+        local id=c.api.boxes.Box(rung).Id
+        local locked=autoLock and selectedBoxLocks[id]==true or false
+        if not locked and not autoStock and not managedBoxLocks[id]then continue end
         if c.api.definitions.BoxLocked(c.own.BoxLocks,rung)~=locked then
             return dispatch(c,flag,{kind="unlock",key="boxlock:"..rung..":"..tostring(locked),rung=rung,locked=locked},
                 function(f)return f.plot:Invoke(f.api.definitions.NET.LockBox,rung,locked)end,
-                function(f)return f.api.definitions.BoxLocked(f.own.BoxLocks,rung) end)
+                function(f)return f.api.definitions.BoxLocked(f.own.BoxLocks,rung)~=locked end)
         end
+        if not locked then managedBoxLocks[id]=nil end
     end
     return false
 end
@@ -1326,6 +1169,7 @@ local function farmTargets(c)
     return result
 end
 local function farmStep(c)
+    if rainbow.busy then return end
     if not enabled("EventStoreFastFarm") then return end
     if controller.farmScope~=c.scope then clearFarm();controller.farmScope=c.scope end
     local now=os.clock()
@@ -1367,6 +1211,80 @@ local function farmStep(c)
 end
 
 -- ============================================================================
+-- [MS-RAINBOW] Chỉ đánh chest đang mở, UID lấy mới từ frontend mỗi lượt.
+local function finishRainbow(c)
+    if not rainbow.busy then return end
+    rainbow.busy=false;rainbow.nextSend=0
+    clearFarm()
+    if c and controller.active then
+        local home=c.api.base.ZoneLanding(c.plot)
+        if home and c.character.Parent and c.root.Parent then
+            c.character:PivotTo(home*CFrame.new(0,3,0))
+            c.root.AssemblyLinearVelocity=Vector3.zero
+        end
+    end
+end
+local function rainbowStep(c)
+    local flag="EventStoreAutoRainbowChest"
+    if not enabled(flag)then finishRainbow(c);return false end
+    local util=require(game.ReplicatedStorage.Library.Util.MysteryStoreRainbow)
+    local part=enabled(flag)and util.Part()or 0
+    if part<1 or part>util.CHESTS then finishRainbow(c);return false end
+    if not rainbow.busy then
+        if lease or waiting("main",c)then return true end
+        clearFarm();releaseNativeFarm();padContext=nil
+        rainbow.busy=true
+    end
+    local things=workspace:FindFirstChild("__THINGS")
+    local instances=things and things:FindFirstChild("__INSTANCE_CONTAINER")
+    local active=instances and instances:FindFirstChild("Active")
+    local model=active and active:FindFirstChild("MysteryStore")
+    local models=model and(model:FindFirstChild("Models")or model)
+    local world=require(game.ReplicatedStorage.Library.Types.MysteryStore.World)
+    local root=models and world.Rainbow(models)
+    local markers=root and root:FindFirstChild("Chests")
+    local entrance=root and root:FindFirstChild("Entrance")
+    local marker=markers and markers:FindFirstChild(tostring(part))
+    if not marker or not entrance then report("rainbow","Waiting for Rainbow map to load.");return true end
+    local position=marker.Position
+    local delta=entrance.Position-position
+    local direction=Vector3.new(delta.X,0,delta.Z)
+    if direction.Magnitude<0.01 then return true end
+    local point=position+direction.Unit*28.5
+    local params=RaycastParams.new();params.FilterType=Enum.RaycastFilterType.Include
+    params.FilterDescendantsInstances={root:FindFirstChild("Sections")or root}
+    local hit=workspace:Raycast(point+Vector3.new(0,20,0),Vector3.new(0,-60,0),params)
+    if not hit or hit.Normal.Y<0.7 then return true end
+    local humanoid=c.character:FindFirstChildOfClass("Humanoid")
+    local destination=hit.Position+Vector3.new(0,humanoid.HipHeight+c.root.Size.Y/2,0)
+    if (c.root.Position-destination).Magnitude>4 then
+        c.api.network.Fire("RequestStreaming",destination)
+        c.character:PivotTo(CFrame.new(destination,Vector3.new(position.X,destination.Y,position.Z)))
+        c.root.AssemblyLinearVelocity=Vector3.zero
+        return true
+    end
+    local folder=things:FindFirstChild("Breakables")
+    local target
+    if folder then for _,m in ipairs(folder:GetChildren())do
+        if m:GetAttribute("BreakableID")=="Rainbow Chest "..part.." (Mystery Store)"
+            and m:GetAttribute("ParentID")=="MysteryStore"then
+            local uid=m:GetAttribute("BreakableUID")
+            local data=uid and c.api.breaks.Get(uid)
+            if data and data.health>0 and not data.disableDamage then target=uid;break end
+        end
+    end end
+    if not target or os.clock()<rainbow.nextSend then return true end
+    local payload={}
+    for _,pet in pairs(c.api.playerPet.GetByPlayer(c.api.player)or {})do if pet.euid then payload[pet.euid]=target end end
+    if next(payload)then
+        c.api.network.Fire("Breakables_JoinPetBulk",payload)
+        assigned=table.clone(payload)
+        rainbow.nextSend=os.clock()+0.5
+    end
+    report("rainbow",nil)
+    return true
+end
+
 -- [MS-OPTIMIZE] Giảm công tạo/animate model và FX, phần Super Optimize chưa chặn.
 -- Không sửa save, mạng, customers metadata, máy/pad, collision hoặc cách tính reward.
 local visualEdits={}
@@ -1545,6 +1463,7 @@ end
 -- ============================================================================
 -- [MS-WORKERS] Main tuần tự; farm/gift/boost riêng, không bị animation giữ vòng chính.
 local function mainStep(c)
+    if rainbowStep(c)then return end
     trimCooldowns()
     if waiting("main",c) or lease then return end
     -- Establish native farming once, then park before independent operations.
@@ -1570,6 +1489,7 @@ local function anyEnabled()
     return false
 end
 local function stopJobs()
+    finishRainbow()
     resetTargetCache()
     for _,job in pairs(controller.jobs)do pcall(task.cancel,job)end
     table.clear(controller.jobs)
@@ -1686,6 +1606,7 @@ local function worker(name,delay,step)
         while controller.active and anyEnabled() do
             local ok,problem=pcall(function()
                 if controller.entryMoving then return end
+                if rainbow.busy and name~="main"then return end
                 local c=context()
                 if c then step(c) elseif name=="farm" then
                     clearFarm()
@@ -1702,10 +1623,9 @@ local function worker(name,delay,step)
         end
     end)
 end
-local function setToggle(flag,on,shared)
+local function setToggle(flag,on)
     if not controller.active then return end
     controller.flags[flag]=on==true
-    controller.shared=shared or controller.shared
     if on then ensureEntry() end
     if flag=="EventStoreOptimize" then
         if on then
@@ -1715,6 +1635,7 @@ local function setToggle(flag,on,shared)
         return
     end
     if not on then
+        if flag=="EventStoreAutoRainbowChest"then finishRainbow()end
         if flag=="EventStoreFastFarm" or flag=="EventStoreAutoStock" then
             pcall(leaveOwnedPad)
             pcall(releaseNativeFarm)
@@ -1774,19 +1695,36 @@ local function configure(settings)
 end
 controller.Configure=configure
 features.EventStoreSettings={configure=configure}
+features.EventStoreLockedBoxes={default={},getOptions=function()
+    local library=game.ReplicatedStorage.Library
+    local boxes=require(library.Types.MysteryStore.Boxes)
+    local defs=require(library.Types.MysteryStore)
+    local result={}
+    for rung=defs.LOCKABLE_FROM,boxes.Count()do result[#result+1]=boxes.Box(rung).Id end
+    return result
+end,duy=function(values)
+    assert(type(values)=="table","EventStoreLockedBoxes must be a list of box IDs")
+    local allowed=features.EventStoreLockedBoxes.getOptions()
+    local selected={}
+    for _,id in ipairs(values)do
+        assert(table.find(allowed,id),"Box cannot be locked: "..tostring(id))
+        selected[id]=true
+    end
+    for id in pairs(selectedBoxLocks)do managedBoxLocks[id]=true end
+    for id in pairs(selected)do managedBoxLocks[id]=true end
+    selectedBoxLocks=selected
+end}
 
 -- ============================================================================
 -- [MS-EXPORT] Callback chung cho UI và launcher; không tự bật khi load.
 for _,flag in ipairs({"EventStoreFastFarm","EventStoreAutoRegister","EventStoreAutoLevel","EventStoreAutoDecor",
-    "EventStoreAutoStock","EventStoreAutoGift","EventStoreAutoMerchant","EventStoreAutoCombine","EventStoreAutoBoost","EventStoreOptimize"}) do
-    features[flag]={duy=function(on,shared)setToggle(flag,on,shared)end}
+    "EventStoreAutoStock","EventStoreAutoGift","EventStoreAutoMerchant","EventStoreAutoCombine","EventStoreAutoBoost","EventStoreOptimize","EventStoreAutoRainbowChest","EventStoreAutoLockBoxes"}) do
+    features[flag]={duy=function(on)setToggle(flag,on)end}
 end
 return features
 
 end)()
-local stopStats=features.Stop
 features.Stop=function()
- stopStats()
  local runtime=getgenv().DuyDuy209MysteryStore
  if runtime and runtime.Stop then runtime.Stop() end
 end
