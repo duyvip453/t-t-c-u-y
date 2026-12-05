@@ -807,39 +807,50 @@ local function renderInventory(data)
     previousSignature=data.signature
 end
 -- [UI-STATS-WORKER] — một worker hiển thị, hủy qua lifecycle UI khi đóng/reload.
+local statsErrors={}
+local function updateStatistic(key,reader,render)
+    local ok,value=pcall(reader)
+    if ok and value and not controller.stopped then ok,value=pcall(render,value) end
+    if not ok then
+        local problem=tostring(value)
+        if statsErrors[key]~=problem then
+            statsErrors[key]=problem
+            warn("[Duy Duy / "..key.."] "..problem)
+        end
+    else statsErrors[key]=nil end
+end
+-- Một lượt đọc/hiển thị trước khi Apply bật worker; baseline lấy từ phiên mới.
+local function refreshStatistics()
+    local statistics=features.Statistics
+    updateStatistic("Info1",statistics.ReadInfo1,renderInfo1)
+    updateStatistic("Inventory",statistics.ReadInventory,renderInventory)
+    updateStatistic("Info2",statistics.ReadInfo2,renderInfo2)
+    if type(statistics.ReadBoostInfo)=="function" then
+        updateStatistic("Boosts",statistics.ReadBoostInfo,renderBoostInfo)
+    end
+end
 local function startStatistics()
     if statsJob then return end
     local statistics=features.Statistics
-    local lastErrors={}
-    local function update(key,reader,render)
-        local ok,value=pcall(reader)
-        if ok and value and not controller.stopped then ok,value=pcall(render,value) end
-        if not ok then
-            local problem=tostring(value)
-            if lastErrors[key]~=problem then
-                lastErrors[key]=problem
-                warn("[Duy Duy / "..key.."] "..problem)
-            end
-        else lastErrors[key]=nil end
-    end
     statsJob=task.defer(function()
-        local nextInfo,nextInventory,nextBoost=0,0,0
+        local now=os.clock()
+        local nextInfo,nextInventory,nextBoost=now+2,now+5,now+1
         while not controller.stopped do
             local visible=panel.Visible
             local now=os.clock()
             if gui.Enabled then
                 if visible and now>=nextBoost and type(statistics.ReadBoostInfo)=="function" then
                     nextBoost=now+1
-                    update("Boosts",statistics.ReadBoostInfo,renderBoostInfo)
+                    updateStatistic("Boosts",statistics.ReadBoostInfo,renderBoostInfo)
                 end
                 if now>=nextInfo then
                     nextInfo=now+(visible and 2 or 10)
-                    update("Info1",statistics.ReadInfo1,renderInfo1)
-                    update("Info2",statistics.ReadInfo2,renderInfo2)
+                    updateStatistic("Info1",statistics.ReadInfo1,renderInfo1)
+                    updateStatistic("Info2",statistics.ReadInfo2,renderInfo2)
                 end
                 if visible and now>=nextInventory then
                     nextInventory=now+5
-                    update("Inventory",statistics.ReadInventory,renderInventory)
+                    updateStatistic("Inventory",statistics.ReadInventory,renderInventory)
                 end
             end
             task.wait(visible and 1 or 5)
@@ -936,9 +947,8 @@ local function registerBackground(id,feature)
 end
 -- [UI-14] STARTUP CONFIG — mặc định mới + launcher hiện tại, không phục hồi phiên cũ
 local function finish()
-    -- Chụp baseline trước khi áp cấu hình bật tính năng.
-    local captured, captureProblem=pcall(features.Statistics.Start)
-    if not captured then warn("[Duy Duy / Statistics] "..tostring(captureProblem)) end
+    -- Luôn làm mới bảng trước khi áp cấu hình bật tính năng.
+    refreshStatistics()
     -- Chỉ áp cấu hình sau khi đã tạo hết control, và đã hợp nhất override.
     local known, merged = {}, {}
     for id,value in pairs(settings.Defaults) do merged[id]=value end
