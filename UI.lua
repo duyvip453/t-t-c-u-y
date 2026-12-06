@@ -34,6 +34,7 @@ local CONTROL_GROUPS = {
     box={combine="EventStoreAutoCombine",autoLock="EventStoreAutoLockBoxes",locked="EventStoreLockedBoxes"},
     booth={sell="EventStoreAutoStock",vipOnly="EventStoreVipOnly"},
     chest={rainbow="EventStoreAutoRainbowChest"},
+    gumball={auto="EventStoreAutoGumball"},
     gift={open="EventStoreAutoGift"},
     boost={use="EventStoreAutoBoost"},
     optimize={event="EventStoreOptimize"},
@@ -1074,6 +1075,7 @@ configureBackground(registerBackground)
 -- EVENT STORE
 createToggle("EventStoreFastFarm","Event Fast Farm")
 createToggle("EventStoreAutoRainbowChest","Auto Rainbow Chest")
+createToggle("EventStoreAutoGumball","Auto Gumball Machine")
 createToggle("EventStoreAutoRegister","Auto Upgrade Register")
 createToggle("EventStoreAutoLevel","Auto Upgrade House")
 createToggle("EventStoreAutoDecor","Auto Place Best Decor")
