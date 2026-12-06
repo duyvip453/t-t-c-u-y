@@ -339,6 +339,9 @@ local dependencies
 local lease
 local rainbow={busy=false,nextSend=0}
 local selectedBoxLocks,managedBoxLocks={},{}
+local vipOnly=false
+local refillTarget
+local refillScope
 local assigned = {}
 local nativeFarm={owned=false,nextAttempt=0}
 local workMetrics={targetScans=0,targetReads=0,bulkSends=0,taps=0,requests=0,rejected=0}
@@ -483,7 +486,46 @@ local function topSellerLocks(c)
     end
     return true
 end
+-- [MS-BOOTH-REFILL] Giữ ít nhất một box 7, 8, 9 trên booth, bổ sung từng loại.
+local function boothRefillPlan(c)
+    local counts={[7]=0,[8]=0,[9]=0}
+    local booth=c.plot:Save("Booth") or {}
+    for _,entry in pairs(booth) do
+        if type(entry)=="table" then
+            local rung=c.api.boxes.Index(entry.Id)
+            if counts[rung]~=nil then counts[rung]+=1 end
+        end
+    end
+    local available={[7]=0,[8]=0,[9]=0}
+    for _,item in pairs(inventory(c.data,"Lootbox")) do
+        local rung=c.api.boxes.Index(item.id)
+        if available[rung]~=nil and not item._lk then available[rung]+=item._am or 1 end
+    end
+    if refillScope~=c.scope then refillScope=c.scope;refillTarget=nil end
+    if refillTarget and (counts[refillTarget]>0 or available[refillTarget]<=0) then refillTarget=nil end
+    if not refillTarget then
+        for rung=9,7,-1 do
+            if counts[rung]==0 and available[rung]>0 then refillTarget=rung;break end
+        end
+    end
+    return {counts=counts,target=refillTarget,booth=booth}
+end
+local function refillLocksReady(c,target)
+    for rung=c.api.definitions.LOCKABLE_FROM,c.api.boxes.Count() do
+        if c.api.definitions.BoxLocked(c.own.BoxLocks,rung)~=(rung~=target) then return false end
+    end
+    return true
+end
+local function combineReserve(id)
+    local keep=boxKeep[id] or 0
+    if vipOnly and (id=="MysteryStore Box 7" or id=="MysteryStore Box 8") then keep=math.max(keep,1) end
+    return keep
+end
 local function stockReady(c)
+    if vipOnly then
+        local target=boothRefillPlan(c).target
+        return target~=nil and refillLocksReady(c,target) and not c.api.pad.BoothFull()
+    end
     if not topSellerLocks(c) then return true end
     if c.api.definitions.BoxLocked(c.own.BoxLocks,9) then return false end
     local id=c.api.boxes.Box(9).Id
@@ -611,6 +653,10 @@ local function confirmed(p,c)
     end
     if p.kind=="unlock" then
         return c.api.definitions.BoxLocked(c.own.BoxLocks,p.rung)==(p.locked==true)
+    end
+    if p.kind=="unstock" then
+        local entry=(c.plot:Save("Booth") or {})[p.slot]
+        return not entry or entry.Uid~=p.uid
     end
     if p.kind=="combine" or p.kind=="gift" then return amount(c.data,"Lootbox",p.id,p.uid)<p.before end
     if p.kind=="boost" then return amount(c.data,"Consumable",p.id,p.uid)<p.before end
@@ -796,7 +842,7 @@ local function combineChoice(c)
         for _,item in pairs(inventory(c.data,"Lootbox")) do
             if item.id==box.Id and not item._lk then available+=item._am or 1 end
         end
-        local surplus=available-(boxKeep[box.Id] or 0)
+        local surplus=available-combineReserve(box.Id)
         if ratio>0 and surplus>=ratio then
             for uid,item in pairs(inventory(c.data,"Lootbox")) do
                 local count=item._am or 1
@@ -827,13 +873,30 @@ local function combineStep(c)
             end
             local required=choice.sets*f.api.combine.Ratio(choice.rung)
             return item and item.id==choice.id and not item._lk
-                and (item._am or 1)>=required and available-(boxKeep[choice.id] or 0)>=required
+                and (item._am or 1)>=required and available-combineReserve(choice.id)>=required
         end,spot,false)
 end
 
 -- ============================================================================
 -- [MS-STOCK] Lock được chọn ưu tiên hơn Auto Stock; keepBoxes chỉ giới hạn ghép.
 local function unlockStockStep(c)
+    if vipOnly and enabled("EventStoreAutoStock") then
+        local target=boothRefillPlan(c).target
+        -- Khóa các loại khác trước, chỉ mở loại cần bổ sung ở lượt cuối.
+        for _,lockOthers in ipairs({true,false}) do
+            for rung=c.api.definitions.LOCKABLE_FROM,c.api.boxes.Count() do
+                local locked=rung~=target
+                if locked~=lockOthers then continue end
+                if c.api.definitions.BoxLocked(c.own.BoxLocks,rung)~=locked then
+                    dispatch(c,"EventStoreAutoStock",{kind="unlock",key="refill-lock:"..rung..":"..tostring(locked),rung=rung,locked=locked},
+                        function(f)return f.plot:Invoke(f.api.definitions.NET.LockBox,rung,locked)end,
+                        function(f)return vipOnly and c.scope==f.scope and boothRefillPlan(f).target==target end)
+                    return true -- Dù đang cooldown vẫn chờ khóa xác nhận trước khi lên pad.
+                end
+            end
+        end
+        return false
+    end
     local autoLock=enabled("EventStoreAutoLockBoxes")
     local autoStock=enabled("EventStoreAutoStock")
     if not autoStock and not autoLock then return false end
@@ -900,15 +963,34 @@ local function parkFarmOnPad(c)
     end
     return true
 end
+-- Booth đầy hộp trùng/loại khác: thu hồi một ô để bổ sung loại đang thiếu.
+local function refillSpaceStep(c)
+    if not vipOnly or not c.api.pad.BoothFull() then return false end
+    local plan=boothRefillPlan(c)
+    if not plan.target then return false end
+    for slot,entry in pairs(plan.booth) do
+        local rung=c.api.boxes.Index(entry.Id)
+        if plan.counts[rung]==nil or plan.counts[rung]>1 then
+            return dispatch(c,"EventStoreAutoStock",{kind="unstock",key="refill-space:"..slot,slot=slot,uid=entry.Uid},
+                function(f)return f.plot:Invoke(f.api.definitions.NET.UnstockBox,slot)end,
+                function(f)
+                    local current=(f.plot:Save("Booth") or {})[slot]
+                    return vipOnly and boothRefillPlan(f).target~=nil and current and current.Uid==entry.Uid
+                end)
+        end
+    end
+    return false
+end
 local function stockStep(c)
     local flag="EventStoreAutoStock"
     if not enabled(flag) then return false end
     if unlockStockStep(c) then return true end
+    if refillSpaceStep(c) then return true end
     if not stockReady(c) then return false end
     local parked=parkFarmOnPad(c)
     if parked~=nil then return parked end
     if wantsPad(c) then return true end
-    if not topSellerLocks(c) and enabled("EventStoreAutoCombine") and combineChoice(c) then return false end
+    if not vipOnly and not topSellerLocks(c) and enabled("EventStoreAutoCombine") and combineChoice(c) then return false end
     if c.api.pad.BoothFull() or os.clock()<(controller.nextStock or 0) then return false end
     local count=0
     for _,item in pairs(inventory(c.data,"Lootbox")) do
@@ -923,9 +1005,10 @@ local function stockStep(c)
     while valid(c,flag) and os.clock()<deadline and not c.api.pad.BoothFull() do
         local fresh=context()
         if not fresh or fresh.plot~=c.plot or not stockReady(fresh) then break end
-        if not topSellerLocks(fresh) and enabled("EventStoreAutoCombine") and combineChoice(fresh) then break end
+        if not vipOnly and not topSellerLocks(fresh) and enabled("EventStoreAutoCombine") and combineChoice(fresh) then break end
         task.wait(0.2)
     end
+    if vipOnly and owned then owned.back=c.api.base.ZoneLanding(c.plot) or owned.back end
     releaseLease(owned)
     controller.nextStock=os.clock()+2
     return true
@@ -1493,14 +1576,14 @@ end
 local function mainStep(c)
     if rainbowStep(c)then return end
     trimCooldowns()
-    -- Rời pad ngay khi hết box 9; không chờ xác nhận tác vụ nền tới 12 giây.
+    -- Rời pad khi đã bổ sung đủ hoặc chưa có hộp cần lên booth, không chờ tác vụ nền.
     if not lease and enabled("EventStoreAutoStock") and not stockReady(c) and c.api.pad.OnPad() then
         padContext=c
         leaveOwnedPad()
     end
-    -- Chỉ khóa đủ 2–8 mới ưu tiên box 9; chờ xác nhận tác vụ không giữ chân bán.
+    -- Bổ sung bộ 7/8/9 hoặc bán box9 được ưu tiên trước tác vụ nền.
     -- Lease đang di chuyển vẫn phải hoàn tất để không có hai chủ vị trí.
-    if not lease and enabled("EventStoreAutoStock") and topSellerLocks(c) and stockReady(c) and stockStep(c) then return end
+    if not lease and enabled("EventStoreAutoStock") and (vipOnly or (topSellerLocks(c) and stockReady(c))) and stockStep(c) then return end
     if waiting("main",c) or lease then return end
     -- Áp khóa trước khi quyết định vào pad, tránh bán trong lúc khóa chưa xác nhận.
     if unlockStockStep(c) then return end
@@ -1733,6 +1816,12 @@ local function configure(settings)
 end
 controller.Configure=configure
 features.EventStoreSettings={configure=configure}
+features.EventStoreVipOnly={default=false,duy=function(on)
+    assert(type(on)=="boolean","Box 7/8/9 refill requires true/false")
+    vipOnly=on
+    refillTarget=nil
+    refillScope=nil
+end}
 features.EventStoreLockedBoxes={default={},getOptions=function()
     local library=game.ReplicatedStorage.Library
     local boxes=require(library.Types.MysteryStore.Boxes)
