@@ -32,7 +32,7 @@ local CONTROL_GROUPS = {
     house={upgrade="EventStoreAutoLevel"},
     decor={place="EventStoreAutoDecor",buy="EventStoreAutoMerchant"},
     box={combine="EventStoreAutoCombine",autoLock="EventStoreAutoLockBoxes",locked="EventStoreLockedBoxes"},
-    booth={sell="EventStoreAutoStock"},
+    booth={sell="EventStoreAutoStock",vipOnly="EventStoreVipOnly"},
     chest={rainbow="EventStoreAutoRainbowChest"},
     gift={open="EventStoreAutoGift"},
     boost={use="EventStoreAutoBoost"},
@@ -1080,6 +1080,7 @@ createToggle("EventStoreAutoDecor","Auto Place Best Decor")
 createBoxLockDropdown()
 createToggle("EventStoreAutoLockBoxes","Auto Lock Boxes")
 createToggle("EventStoreAutoStock","Auto Stock Booth")
+createToggle("EventStoreVipOnly","Keep Box 7 / 8 / 9 Stocked")
 createToggle("EventStoreAutoGift","Auto Open Event Gift")
 createToggle("EventStoreAutoBoost","Auto Use Event Boost")
 createToggle("EventStoreAutoMerchant","Auto Buy Decor")
