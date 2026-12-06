@@ -338,6 +338,7 @@ environment.DuyDuy209MysteryStore = controller
 local dependencies
 local lease
 local rainbow={busy=false,nextSend=0}
+local gumball={nextAt=0,pending=nil,scope=nil}
 local selectedBoxLocks,managedBoxLocks={},{}
 local vipOnly=false
 local refillTarget
@@ -1323,9 +1324,13 @@ end
 
 -- ============================================================================
 -- [MS-RAINBOW] Chỉ đánh chest đang mở, UID lấy mới từ frontend mỗi lượt.
+local function gumballTokens(c)
+    return amount(c.data,"Currency","GumballTokens")
+end
 local function finishRainbow(c)
     if not rainbow.busy then return end
     rainbow.busy=false;rainbow.nextSend=0
+    gumball.pending=nil;gumball.nextAt=0;gumball.scope=nil
     clearFarm()
     if c and controller.active then
         local home=c.api.base.ZoneLanding(c.plot)
@@ -1337,10 +1342,15 @@ local function finishRainbow(c)
 end
 local function rainbowStep(c)
     local flag="EventStoreAutoRainbowChest"
-    if not enabled(flag)then finishRainbow(c);return false end
+    if not enabled(flag) and not enabled("EventStoreAutoGumball") then finishRainbow(c);return false end
     local util=require(game.ReplicatedStorage.Library.Util.MysteryStoreRainbow)
-    local part=enabled(flag)and util.Part()or 0
-    if part<1 or part>util.CHESTS then finishRainbow(c);return false end
+    local part=util.Part()
+    if part<1 or part>util.CHESTS then
+        -- Giữ quyền vị trí từ chest cuối sang máy, tránh tele về nhà giữa chừng.
+        if part>util.CHESTS and enabled("EventStoreAutoGumball") and gumballTokens(c)>0 then return false end
+        finishRainbow(c)
+        return false
+    end
     if not rainbow.busy then
         if lease or waiting("main",c)then return true end
         clearFarm();releaseNativeFarm();padContext=nil
@@ -1393,6 +1403,81 @@ local function rainbowStep(c)
         rainbow.nextSend=os.clock()+0.5
     end
     report("rainbow",nil)
+    return true
+end
+
+-- [MS-GUMBALL] Dùng token sau khi thông Rainbow, xác nhận số dư trước lượt tiếp.
+local function gumballStep(c)
+    local flag="EventStoreAutoGumball"
+    if not enabled(flag) then return false end
+    local lib=game.ReplicatedStorage.Library
+    local util=require(lib.Util.MysteryStoreRainbow)
+    if util.Part()<=util.CHESTS then return false end
+    local tokens=gumballTokens(c)
+    if tokens<=0 then finishRainbow(c);return false end
+    if not rainbow.busy then
+        clearFarm();releaseNativeFarm();padContext=nil
+        rainbow.busy=true
+    end
+    if lease or waiting("main",c) then return true end
+    if gumball.scope~=c.scope then
+        gumball.scope=c.scope;gumball.pending=nil;gumball.nextAt=0
+    end
+    local now=os.clock()
+    if gumball.pending then
+        if tokens<gumball.pending.before then
+            gumball.pending=nil
+        elseif now-gumball.pending.at<12 then
+            return true
+        else
+            gumball.pending=nil;gumball.nextAt=now+5
+            report("gumball","Chưa thấy token giảm; chờ trước khi thử lại.")
+        end
+    end
+    if now<gumball.nextAt then return true end
+    if lease then return true end
+    local things=workspace:FindFirstChild("__THINGS")
+    local instances=things and things:FindFirstChild("__INSTANCE_CONTAINER")
+    local active=instances and instances:FindFirstChild("Active")
+    local model=active and active:FindFirstChild("MysteryStore")
+    local models=model and(model:FindFirstChild("Models")or model)
+    local world=require(lib.Types.MysteryStore.World)
+    local machine=models and world.Machine(models)
+    local pad=machine and machine:FindFirstChild(world.GUMBALL_PAD)
+    local spot=partSpot(pad)
+    if not spot then report("gumball","Waiting for the Gumball Machine to load.");return true end
+    if (c.root.Position-spot.Position).Magnitude>5 then
+        c.api.network.Fire("RequestStreaming",spot.Position)
+        local arrived=approach(c,flag,spot)
+        local owned=lease
+        if owned then
+            if arrived then owned.back=spot end
+            releaseLease(owned)
+        end
+        return true
+    end
+    if not valid(c,flag) then return true end
+    local feature=c.api.store.Feature("Gumball")
+    local maximum=feature.MAX_CRANK or 10
+    local ok,cap=pcall(function()
+        local flags=require(lib.Client.FFlags)
+        local key=flags.Keys.MysteryStore_GumballMaxCrank
+        return key and flags.Get(key)
+    end)
+    if ok and type(cap)=="number" and cap==cap then maximum=math.min(maximum,cap) end
+    local count=math.min(tokens,math.clamp(math.floor(maximum),1,10))
+    gumball.pending={before=tokens,at=now}
+    gumball.nextAt=now+math.max(1,(feature.DROP_SECONDS or 2)+(count-1)*(feature.DROP_SPACING or 0.35))
+    local called,accepted,message=pcall(feature.Crank,count)
+    if called and accepted==true then
+        report("gumball",nil)
+    elseif called then
+        gumball.pending=nil;gumball.nextAt=os.clock()+5
+        report("gumball",message or "Game chưa chấp nhận quay Gumball.")
+    else
+        -- Lỗi trả lời có thể xảy ra sau khi server đã xử lý, giữ pending để đọc số dư.
+        report("gumball",accepted)
+    end
     return true
 end
 
@@ -1575,6 +1660,7 @@ end
 -- [MS-WORKERS] Main tuần tự; farm/gift/boost riêng, không bị animation giữ vòng chính.
 local function mainStep(c)
     if rainbowStep(c)then return end
+    if gumballStep(c)then return end
     trimCooldowns()
     -- Rời pad khi đã bổ sung đủ hoặc chưa có hộp cần lên booth, không chờ tác vụ nền.
     if not lease and enabled("EventStoreAutoStock") and not stockReady(c) and c.api.pad.OnPad() then
@@ -1756,7 +1842,11 @@ local function setToggle(flag,on)
         return
     end
     if not on then
-        if flag=="EventStoreAutoRainbowChest"then finishRainbow()end
+        if flag=="EventStoreAutoRainbowChest" and not enabled("EventStoreAutoGumball") then finishRainbow()end
+        if flag=="EventStoreAutoGumball" then
+            gumball.pending=nil;gumball.nextAt=0;gumball.scope=nil
+            if not enabled("EventStoreAutoRainbowChest") then finishRainbow()end
+        end
         if flag=="EventStoreFastFarm" or flag=="EventStoreAutoStock" then
             pcall(leaveOwnedPad)
             pcall(releaseNativeFarm)
@@ -1782,7 +1872,7 @@ controller.Status=function()
     for id,count in pairs(boxKeep) do keep[id]=count end
     return {active=controller.active,flags=flags,movement=movement.mode,keepBoxes=keep,moving=lease and lease.flag,
         optimizePatches=controller.optimizeCount or 0,removedHouseParts=controller.removedHouseParts or 0,
-        pending=session.pending,errors=controller.errors,workMetrics=table.clone(workMetrics),customerRenderHz=controller.customerRenderHz,nativeFarmOwned=nativeFarm.owned,
+        pending=session.pending,gumballPending=gumball.pending,rainbowBusy=rainbow.busy,errors=controller.errors,workMetrics=table.clone(workMetrics),customerRenderHz=controller.customerRenderHz,nativeFarmOwned=nativeFarm.owned,
         parkedOnPad=padContext~=nil and dependencies~=nil and dependencies.pad.OnPad() or false}
 end
 local function configure(settings)
@@ -1845,7 +1935,7 @@ end}
 -- ============================================================================
 -- [MS-EXPORT] Callback chung cho UI và launcher; không tự bật khi load.
 for _,flag in ipairs({"EventStoreFastFarm","EventStoreAutoRegister","EventStoreAutoLevel","EventStoreAutoDecor",
-    "EventStoreAutoStock","EventStoreAutoGift","EventStoreAutoMerchant","EventStoreAutoCombine","EventStoreAutoBoost","EventStoreOptimize","EventStoreAutoRainbowChest","EventStoreAutoLockBoxes"}) do
+    "EventStoreAutoStock","EventStoreAutoGift","EventStoreAutoMerchant","EventStoreAutoCombine","EventStoreAutoBoost","EventStoreOptimize","EventStoreAutoRainbowChest","EventStoreAutoGumball","EventStoreAutoLockBoxes"}) do
     features[flag]={duy=function(on)setToggle(flag,on)end}
 end
 return features
