@@ -245,6 +245,278 @@ local function setEventToggle(flag,on,step)
 end
 features.EventAutoRoll={default=false,duy=function(on)setEventToggle("EventAutoRoll",on,rollStep)end}
 features.EventAutoUpgrade={default=false,duy=function(on)setEventToggle("EventAutoUpgrade",on,upgradeStep)end}
+
+-- [RNG-AUTOMATION] Configuration is applied before toggles through the UI registry.
+local automation={craftPotions={},usePotions={},useDice={},diceTable={}}
+local automationApi
+function features.ConfigureAutomation(value)
+    assert(type(value)=="table","Automation config must be a table")
+    for _,key in ipairs({"craftPotions","usePotions","useDice","diceTable"}) do
+        assert(type(value[key] or {})=="table",key.." must be a table")
+    end
+    local clean={}
+    for _,key in ipairs({"craftPotions","usePotions","useDice","diceTable"}) do
+        clean[key]={}
+        for index in pairs(value[key] or {}) do
+            assert(type(index)=="number" and index>=1 and index%1==0 and index<=#value[key],
+                key.." must be a contiguous array")
+        end
+        for _,rule in ipairs(value[key] or {}) do
+            assert(type(rule)=="table" and type(rule.id)=="string","Each rule needs an id")
+            local copy=table.clone(rule)
+            assert(copy.enabled==nil or type(copy.enabled)=="boolean","enabled must be true/false")
+            for _,field in ipairs({"tier","amount","keep"}) do
+                local n=copy[field]
+                if n~=nil then
+                    assert(type(n)=="number" and n==n and n<math.huge and n>=0 and n%1==0,
+                        field.." must be a nonnegative integer")
+                end
+            end
+            if key=="craftPotions" or key=="usePotions" then
+                assert(table.find({"RollFaster","MoreCoins","GoldRainbow","Shiny"},copy.id),"Unknown potion")
+                assert(copy.tier and copy.tier>=1 and copy.tier<=3,"Potion tier must be 1..3")
+            else
+                assert(table.find({"Lucky Dice V3","Lucky Dice II V3","Mega Lucky Dice V3","Mega Lucky Dice II V3"},copy.id),"Unknown dice")
+            end
+            assert(copy.amount==nil or copy.amount>=1,"Amount must be positive")
+            clean[key][#clean[key]+1]=copy
+        end
+    end
+    automation=clean
+end
+local function automationDependencies()
+    if automationApi then return automationApi end
+    local api=eventDependencies()
+    if input.automationApi then automationApi=input.automationApi;return automationApi end
+    local lib:any=game:GetService("ReplicatedStorage"):WaitForChild("Library",10)
+    assert(lib,"Game Library unavailable")
+    local function use(m:any):any return require(m) end
+    automationApi={base=api,network=use(lib.Client.Network),save=use(lib.Client.Save),
+        currency=use(lib.Client.CurrencyCmds),zones=use(lib.Util.ChristmasRngZones),
+        zoneCmds=use(lib.Client.InstanceZoneCmds),machines=use(lib.Client.MachineCmds),
+        directory=use(lib.Directory),items=use(lib.Items),inventory=use(lib.Client.InventoryCmds),
+        consumables=use(lib.Client.ConsumableCmds),effects=use(lib.Client.EffectCmds),
+        dice=use(lib.Client.LuckyDiceCmds),diceTypes=use(lib.Types.LuckyDice),
+        front=use(lib.Client.BreakableFrontend),merchantUtil=use(lib.Util.MerchantUtil),
+        http=game:GetService("HttpService"),flags=use(lib.Client.FFlags)}
+    return automationApi
+end
+local function inEvent(a) return not stopped and a.base.instance.GetInstanceID()=="ChristmasRng" end
+local function container(a) return a.inventory.Container() end
+local function amount(a,item)
+    local bag=container(a)
+    return bag and bag:CountAny(item) or 0
+end
+local function potion(a,rule)
+    return a.items.Consumable("ChristmasRng "..rule.id.." Potion"):SetTier(rule.tier)
+end
+local function openZoneStep()
+    local a=automationDependencies()
+    if not inEvent(a) then return 2 end
+    local zone=a.zones.NextZone(function(id)return a.zoneCmds.IsUnlocked(id)end)
+    if not zone then return 3 end
+    local price=a.zones.PriceForZone(zone)
+    if price and a.currency.CanAfford("ChristmasRngCoins",price) then
+        a.network.Invoke("InstanceZones_RequestPurchase","ChristmasRng",zone,price)
+    end
+    return 2
+end
+local function usePotionStep()
+    local a=automationDependencies()
+    if not inEvent(a) then return 2 end
+    for _,rule in ipairs(automation.usePotions) do
+        if rule.enabled~=false then
+            local item=potion(a,rule)
+            local effect="ChristmasRng "..rule.id.." Potion"
+            local tier,remaining=a.effects.GetBest(effect)
+            if (tier==0 or tier<=rule.tier and remaining<=1) and amount(a,item)>(rule.keep or 0) then
+                -- Resolve the actual inventory UID, never the descriptor's generated UID.
+                local data=a.save.Get()
+                for uid,entry in pairs(data and data.Inventory and data.Inventory.Consumable or {}) do
+                    local owned=a.items.From("Consumable",table.clone(entry)):SetUID(uid)
+                    if owned:GetId()==item:GetId() and owned:GetTier()==rule.tier then
+                        a.consumables.Consume(owned,1)
+                        return 2
+                    end
+                end
+            end
+        end
+    end
+    return 1
+end
+local function useDiceStep()
+    local a=automationDependencies()
+    if not inEvent(a) then return 2 end
+    for _,rule in ipairs(automation.useDice) do
+        if rule.enabled~=false then
+            local standard=a.diceTypes.ItemInfo.Standard[rule.id]
+            local mega=a.diceTypes.ItemInfo.Mega[rule.id]
+            local remaining=standard and a.dice.GetTimerForStandardIndex(standard.Order)
+                or mega and a.dice.GetAmountForMegaIndex(mega.Order)
+            local ready=remaining and remaining<=(standard and 1 or 0)
+            if ready and amount(a,a.items.Misc(rule.id))>(rule.keep or 0) then
+                a.network.Invoke("LuckyDice_Consume_V3",rule.id,1)
+                return 2
+            end
+        end
+    end
+    return 0.5
+end
+local function diceTableStep()
+    local a=automationDependencies()
+    if not inEvent(a) then return 2 end
+    for _,rule in ipairs(automation.diceTable) do
+        if rule.enabled~=false and a.diceTypes.RecipeReady(rule.id) then
+            local n=math.min(rule.amount or 1,a.dice.ComputeMaxCraftable(rule.id),a.diceTypes.MAX_AMOUNT)
+            for _,ingredient in ipairs(a.diceTypes.Recipes[rule.id]) do
+                local reserve=0
+                if ingredient.Class.Name=="Misc" then
+                    for _,other in ipairs(automation.diceTable) do
+                        if other.id==ingredient:GetId() then reserve=math.max(reserve,other.keep or 0) end
+                    end
+                    for _,other in ipairs(automation.useDice) do
+                        if other.id==ingredient:GetId() then reserve=math.max(reserve,other.keep or 0) end
+                    end
+                end
+                n=math.min(n,math.floor(math.max(0,amount(a,ingredient)-reserve)/ingredient:GetAmount()))
+            end
+            if n>=1 then a.dice.Craft(rule.id,n);return 2 end
+        end
+    end
+    return 2
+end
+local function craftPotionStep()
+    local a=automationDependencies()
+    if not inEvent(a) then return 2 end
+    local definition=a.directory.HalloweenCraftingMachines.ChristmasRngPotions
+    local usable,reason=a.machines.CanUse(definition.MachineName)
+    if not usable then
+        local feature=(features :: any).EventAutoCraftPotion
+        feature.status=reason or "Waiting for machine access"
+        return 3
+    end
+    local queue=a.network.Invoke("HalloweenCraftingMachine_GetQueue")
+    if not enabled.EventAutoCraftPotion or not inEvent(a) then return 2 end
+    if type(queue)~="table" then return 3 end
+    for _,entry in ipairs(queue) do
+        if entry.MachineId==definition._id then
+            local recipe=definition.Recipes[entry.RecipeIndex]
+            local seconds=recipe and definition.CraftSeconds(nil,recipe.Duration or 0)
+            if seconds and type(entry.CreationTime)=="number"
+                and workspace:GetServerTimeNow()>=entry.CreationTime+seconds then
+                a.network.Invoke("HalloweenCraftingMachine_Claim",entry.UID)
+                return 2
+            end
+        end
+    end
+    for _,rule in ipairs(automation.craftPotions) do
+        if rule.enabled~=false then
+            for index,recipe in ipairs(definition.Recipes) do
+                if recipe.Result:GetId()==potion(a,rule):GetId() and recipe.Result:GetTier()==rule.tier
+                    and definition.HasUpgrade(nil,recipe.RequiredUpgradeId) then
+                    local queued=false
+                    for _,entry in ipairs(queue) do
+                        if entry.MachineId==definition._id and entry.RecipeIndex==index then queued=true end
+                    end
+                    if not queued then
+                        local n=math.min(rule.amount or 1,definition.Batch(nil))
+                        for _,ingredient in ipairs(recipe.Ingredients) do
+                            local cost=ingredient.Amount or 1
+                            if ingredient.AmountFFlag then
+                                local raw=a.flags.Get(a.flags.Keys[ingredient.AmountFFlag])
+                                if type(raw)=="string" then raw=a.http:JSONDecode(raw)[ingredient.AmountIndex] end
+                                if type(raw)=="number" then cost=raw end
+                            end
+                            n=math.min(n,math.floor(amount(a,ingredient.Item)/math.max(1,cost)))
+                        end
+                        if n>=1 then
+                            a.network.Invoke("HalloweenCraftingMachine_StartCraft",definition._id,index,n)
+                            return 2
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return 2
+end
+local movementOwner,movementUntil
+local function approach(a,position,owner)
+    if movementOwner and movementOwner~=owner and clock()<movementUntil then return false end
+    movementOwner,movementUntil=owner,clock()+5
+    local character=a.base.player.Character
+    local root=character and character:FindFirstChild("HumanoidRootPart")
+    if not root or root.Anchored then return false end
+    if (root.Position-position).Magnitude>18 then
+        root.CFrame=CFrame.new(position+Vector3.new(0,3,10),position)
+        return false
+    end
+    return true
+end
+local function buyDiceStep()
+    local a=automationDependencies()
+    if not inEvent(a) then return 3 end
+    local id="ChristmasRngDiceMerchant"
+    local offers=a.network.Invoke("Merchant_GetOffers")
+    if not enabled.EventAutoBuyDice or not inEvent(a) then return 3 end
+    local shop=type(offers)=="table" and offers[id]
+    if not shop or type(shop.Offers)~="table" then return 5 end
+    local data=a.save.Get()
+    if not data then return 3 end
+    local respect=a.merchantUtil.RespectLevelFromExperience((data.MerchantExperience or {})[id] or 0)
+    for slot,offer in pairs(shop.Offers) do
+        if offer.Stock>0 and respect>=offer.Respect then
+            local item=a.items.From(offer.ItemData.class,offer.ItemData.data)
+            local price=a.items.From(offer.PriceData.class,offer.PriceData.data)
+            local isDice=a.diceTypes.ItemInfo.Standard[item:GetId()] or a.diceTypes.ItemInfo.Mega[item:GetId()]
+            if isDice and amount(a,price)>=price:GetAmount() then
+                local machine=a.machines.GetAll(a.directory.Merchants[id].MachineName)[1]
+                if not machine then return 3 end
+                if not approach(a,machine.Position,"merchant") then return 0.5 end
+                if not a.machines.CanUse(machine.MachineName) then return 2 end
+                a.network.Invoke("Merchant_RequestPurchase",id,tonumber(slot),false,shop.Seed)
+                return 2
+            end
+        end
+    end
+    return 5
+end
+local function chestStep()
+    local a=automationDependencies()
+    if not inEvent(a) then return 2 end
+    local things=workspace:FindFirstChild("__THINGS")
+    local folder=things and things:FindFirstChild("Breakables")
+    if not folder then return 2 end
+    local click=getfenv(a.front.Get).forceClickBreakable
+    assert(type(click)=="function","Native breakable click unavailable")
+    for _,model in ipairs(folder:GetChildren()) do
+        local uid=model:GetAttribute("BreakableUID")
+        local target=uid and a.front.Get(uid)
+        if target and target.model and (target.id=="Mega Rng Chest"
+            or table.find({"ChristmasRng Elf Chest","ChristmasRng Wreath Chest",
+                "ChristmasRng Bell Chest","ChristmasRng Present Chest"},target.id)) then
+            local position=target.position or target.model:GetPivot().Position
+            if approach(a,position,"chest") then click(uid,true) end
+            return 0.5
+        end
+    end
+    return 2
+end
+local mutating=false
+for flag,step in pairs({EventAutoOpenZone=openZoneStep,EventAutoCraftPotion=craftPotionStep,
+    EventAutoUsePotion=usePotionStep,EventAutoUseDice=useDiceStep,EventAutoDiceTable=diceTableStep,
+    EventAutoBuyDice=buyDiceStep,EventAutoBreakChest=chestStep}) do
+    features[flag]={default=false,duy=function(on)
+        setEventToggle(flag,on,function()
+            if mutating then return 0.2 end
+            mutating=true
+            local ok,result=pcall(step)
+            mutating=false
+            if not ok then error(result,0) end
+            return result
+        end)
+    end}
+end
 function features.Stop()
     stopped=true
     -- Để request native đang chờ hoàn tất và nhả khóa của game; không cancel giữa Invoke.
