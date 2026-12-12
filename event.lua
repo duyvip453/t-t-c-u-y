@@ -265,18 +265,22 @@ function features.ConfigureAutomation(value)
             if type(rule)=="string" then rule={id=rule} end
             assert(type(rule)=="table" and type(rule.id)=="string","Each rule needs an id")
             local copy=table.clone(rule)
+            if copy.amount==nil then copy.amount=copy.amout end
+            copy.amout=nil
             if key=="craftPotions" or key=="usePotions" then
                 local name,roman=copy.id:match("^(.-)%s+(I+)$")
                 if name then
                     copy.id=name
                     copy.tier=({I=1,II=2,III=3})[roman]
                 end
+                copy.id=copy.id:gsub("^RNG%s+","")
                 copy.id=({["Roll Potion"]="RollFaster",["Coins Potion"]="MoreCoins",
                     ["Rarity Potion"]="GoldRainbow",["Shiny Potion"]="Shiny"})[copy.id] or copy.id
                 if key=="craftPotions" then copy.amount=1 end
             else
                 copy.id=({["Lucky Dice"]="Lucky Dice V3",["Lucky Dice II"]="Lucky Dice II V3",
-                    ["Mega Dice"]="Mega Lucky Dice V3",["Mega Dice II"]="Mega Lucky Dice II V3"})[copy.id] or copy.id
+                    ["Mega Dice"]="Mega Lucky Dice V3",["Mega Dice II"]="Mega Lucky Dice II V3",
+                    ["Mega Lucky Dice"]="Mega Lucky Dice V3",["Mega Lucky Dice II"]="Mega Lucky Dice II V3"})[copy.id] or copy.id
             end
             assert(copy.enabled==nil or type(copy.enabled)=="boolean","enabled must be true/false")
             for _,field in ipairs({"tier","amount","keep"}) do
@@ -292,7 +296,6 @@ function features.ConfigureAutomation(value)
             else
                 assert(table.find({"Lucky Dice V3","Lucky Dice II V3","Mega Lucky Dice V3","Mega Lucky Dice II V3"},copy.id),"Unknown dice")
             end
-            assert(copy.amount==nil or copy.amount>=1,"Amount must be positive")
             clean[key][#clean[key]+1]=copy
         end
     end
@@ -381,7 +384,8 @@ local function diceTableStep()
     if not inEvent(a) then return 2 end
     for _,rule in ipairs(automation.diceTable) do
         if rule.enabled~=false and a.diceTypes.RecipeReady(rule.id) then
-            local n=math.min(rule.amount or 1,a.dice.ComputeMaxCraftable(rule.id),a.diceTypes.MAX_AMOUNT)
+            local limit=rule.amount==0 and a.diceTypes.MAX_AMOUNT or (rule.amount or 1)
+            local n=math.min(limit,a.dice.ComputeMaxCraftable(rule.id),a.diceTypes.MAX_AMOUNT)
             for _,ingredient in ipairs(a.diceTypes.Recipes[rule.id]) do
                 local reserve=0
                 if ingredient.Class.Name=="Misc" then
