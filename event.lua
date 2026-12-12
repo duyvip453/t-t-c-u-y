@@ -459,14 +459,14 @@ local function craftPotionStep()
     return 2
 end
 local movementOwner,movementUntil
-local function approach(a,position,owner)
+local function approach(a,position,owner,radius)
     if movementOwner and movementOwner~=owner and clock()<movementUntil then return false end
     movementOwner,movementUntil=owner,clock()+5
     local character=a.base.player.Character
     local root=character and character:FindFirstChild("HumanoidRootPart")
     if not root or root.Anchored then return false end
-    if (root.Position-position).Magnitude>18 then
-        root.CFrame=CFrame.new(position+Vector3.new(0,3,10),position)
+    if (root.Position-position).Magnitude>(radius or 18) then
+        root.CFrame=CFrame.new(position+Vector3.new(0,3,radius and 5 or 10),position)
         return false
     end
     return true
@@ -505,8 +505,8 @@ local function chestStep()
     local things=workspace:FindFirstChild("__THINGS")
     local folder=things and things:FindFirstChild("Breakables")
     if not folder then return 2 end
-    local click=getfenv(a.front.Get).forceClickBreakable
-    assert(type(click)=="function","Native breakable click unavailable")
+    local tapChest=getfenv(a.front.Get).forceClickBreakable
+    assert(type(tapChest)=="function","Native chest tap unavailable")
     for _,model in ipairs(folder:GetChildren()) do
         local uid=model:GetAttribute("BreakableUID")
         local target=uid and a.front.Get(uid)
@@ -514,17 +514,187 @@ local function chestStep()
             or table.find({"ChristmasRng Elf Chest","ChristmasRng Wreath Chest",
                 "ChristmasRng Bell Chest","ChristmasRng Present Chest"},target.id)) then
             local position=target.position or target.model:GetPivot().Position
-            if approach(a,position,"chest") then click(uid,true) end
+            if approach(a,position,"chest") then tapChest(uid,false) end
             return 0.5
         end
     end
     return 2
 end
 local mutating=false
+local stationApi
+local function stationDependencies()
+    if stationApi then return stationApi end
+    if input.stationApi then stationApi=input.stationApi;return stationApi end
+    local a=automationDependencies()
+    local lib:any=game:GetService("ReplicatedStorage"):WaitForChild("Library",10)
+    local function use(m:any):any return require(m) end
+    stationApi={a=a,stations=use(lib.Util.ChristmasRngStations),world=use(lib.Types.ChristmasRng.World),
+        elf=use(lib.Util.ChristmasRngElf),damage=use(lib.Modules.RngInstanceDamage),
+        terms=use(lib.Util.ChristmasRngTerms),boards=use(lib.Client.LeaderboardCmds),
+        contests=use(lib.Directory.LeaderboardContests)}
+    return stationApi
+end
+local function opened(a,zone) return zone==1 or a.zoneCmds.IsUnlocked(zone)==true end
+local function piecePosition(piece)
+    if not piece then return nil end
+    if piece:IsA("BasePart") then return piece.Position end
+    if piece:IsA("Model") then return piece:GetPivot().Position end
+    return nil
+end
+local function stationStep()
+    local s=stationDependencies()
+    local a=s.a
+    if not inEvent(a) then return 2 end
+    local instance=a.base.instance.Get()
+    local data=a.save.Get()
+    if not instance or not data then return 2 end
+    local records=data.ChristmasRng and data.ChristmasRng.Stations or {}
+    local best
+    for uid,entry in pairs(data.Inventory.Pet or {}) do
+        local pet=a.items.From("Pet",table.clone(entry)):SetUID(uid)
+        if not pet:Directory().ugc and pet:GetExclusiveLevel()<=0 then
+            local power=s.damage.Compute(pet,0)
+            if type(power)=="number" and (not best or power>best.power) then best={uid=uid,power=power} end
+        end
+    end
+    if not best then return 3 end
+    for zone=2,5 do
+        if opened(a,zone) then
+            local record=records[tostring(zone)]
+            local slots=s.stations.Slots(a.base.player,zone)
+            local free=s.stations.Used(record)<slots
+            local weakest
+            if not free then
+                for uid,entry in pairs(record and record.Entries or {}) do
+                    if entry.State=="held" and type(entry.Pet)=="table" then
+                        local pet=a.items.From("Pet",table.clone(entry.Pet))
+                        local power=s.damage.Compute(pet,0)
+                        if type(power)=="number" and (not weakest or power<weakest.power) then
+                            weakest={uid=uid,power=power}
+                        end
+                    end
+                end
+            end
+            if free or weakest and best.power>weakest.power then
+                local position=piecePosition(s.world.ManagePiece(instance.model,zone))
+                if not position or not approach(a,position,"station",8) then return 1 end
+                if free then
+                    instance:InvokeCustom("ChristmasRng_StationPut",zone,{best.uid})
+                else
+                    -- One pull per tick. Re-read the replicated inventory before the next put.
+                    instance:InvokeCustom("ChristmasRng_StationPull",zone,weakest.uid)
+                end
+                return 2
+            end
+        end
+    end
+    return 5
+end
+local nextStationLoot=clock()+300
+local lootZone=2
+local function collectStationStep()
+    if clock()<nextStationLoot then return 1 end
+    local s=stationDependencies()
+    local a=s.a
+    if not inEvent(a) then return 2 end
+    local instance=a.base.instance.Get()
+    if not instance then return 2 end
+    while lootZone<=5 do
+        local zone=lootZone
+        if opened(a,zone) then
+            local piece=s.world.CollectPad(instance.model,zone) or s.world.ManagePiece(instance.model,zone)
+            local position=piecePosition(piece)
+            if position then
+                if not approach(a,position,"stationLoot",8) then return 1 end
+                instance:InvokeCustom("ChristmasRng_StationClaim",zone)
+            end
+        end
+        lootZone+=1
+        return 1
+    end
+    lootZone=2
+    nextStationLoot=clock()+300
+    return 1
+end
+local function elfStep()
+    local s=stationDependencies()
+    local a=s.a
+    if not inEvent(a) then return 3 end
+    if s.elf.FoundToday(a.base.player) then return 30 end
+    local instance=a.base.instance.Get()
+    if not instance then return 3 end
+    local zone=instance:GetAttribute("ChristmasRngElfZone")
+    local spot=instance:GetAttribute("ChristmasRngElfSpot")
+    if type(zone)~="number" or not opened(a,zone) or type(spot)~="number" then return 5 end
+    local position=piecePosition(s.world.ElfSpot(instance.model,spot))
+    if position and approach(a,position,"elf",8) then instance:InvokeCustom("ChristmasRng_ElfFind") end
+    return 3
+end
+local nextBoardRefresh=0
+local boardRefreshing=false
+function stats.ReadEvent()
+    if stopped then return nil end
+    local s=stationDependencies()
+    local a=s.a
+    if not inEvent(a) then return {outside=true} end
+    local data=a.save.Get()
+    if not data then return nil end
+    local out={zones=0,totalZones=5,coin=a.currency.Get("ChristmasRngCoins"),
+        upgrades=0,totalUpgrades=0,stationUsed=0,stationSlots=0}
+    local records=data.ChristmasRng and data.ChristmasRng.Stations or {}
+    for zone=1,5 do
+        if opened(a,zone) then
+            out.zones+=1
+            if zone>1 then
+                out.stationUsed+=s.stations.Used(records[tostring(zone)])
+                out.stationSlots+=s.stations.Slots(a.base.player,zone)
+            end
+        end
+    end
+    for id,node in pairs(a.base.tree.All()) do
+        if not node.Root then
+            out.totalUpgrades+=1
+            if a.base.upgrades.IsUnlocked(id) then out.upgrades+=1 end
+        end
+    end
+    out.rolls=data.ChristmasRng and data.ChristmasRng.Rolls
+    out.points=data.ChristmasRng and data.ChristmasRng.Points
+    local terms=s.terms.Terms(a.base.player)
+    out.luck=terms and terms.Luck
+    local rollBoard=s.contests.ChristmasRNGRolls.Leaderboard
+    local luckBoard=s.contests.ChristmasRngPoints.Leaderboard
+    local function rank(id)
+        local data=s.boards.Get(id)
+        local playerData=data and data.LocalPlayer
+        local value=playerData and tonumber(playerData.GlobalRank)
+        return value and value>0 and value or nil
+    end
+    out.rollRank=rank(rollBoard)
+    out.luckRank=rank(luckBoard)
+    if not boardRefreshing and clock()>=nextBoardRefresh then
+        nextBoardRefresh=clock()+60
+        boardRefreshing=true
+        task.defer(function()
+            pcall(function()
+                if stopped then return end
+                s.boards.RequestChunk(rollBoard,1)
+                if stopped then return end
+                s.boards.RequestChunk(luckBoard,1)
+            end)
+            boardRefreshing=false
+        end)
+    end
+    return out
+end
 for flag,step in pairs({EventAutoOpenZone=openZoneStep,EventAutoCraftPotion=craftPotionStep,
     EventAutoUsePotion=usePotionStep,EventAutoUseDice=useDiceStep,EventAutoDiceTable=diceTableStep,
-    EventAutoBuyDice=buyDiceStep,EventAutoBreakChest=chestStep}) do
+    EventAutoBuyDice=buyDiceStep,EventAutoBreakChest=chestStep,EventAutoStation=stationStep,
+    EventAutoCollectStationLoot=collectStationStep,EventAutoElfToday=elfStep}) do
     features[flag]={default=false,duy=function(on)
+        if flag=="EventAutoCollectStationLoot" and on and not enabled[flag] then
+            nextStationLoot=clock()+300
+            lootZone=2
+        end
         setEventToggle(flag,on,function()
             if mutating then return 0.2 end
             mutating=true
