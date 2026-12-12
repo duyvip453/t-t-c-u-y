@@ -1838,11 +1838,55 @@ local function startAntiAfk()
   end)
  end)
 end
+-- [PEPPERMINT-PRIORITY] Weather priority stays in background settings.
+moduleFactories.peppermint=function()
+ local enabled,worker=false,nil
+ local deps
+ local feature={default=true}
+ local function dependencies()
+  if deps then return deps end
+  local lib:any=game:GetService("ReplicatedStorage"):WaitForChild("Library",10)
+  local function use(m:any):any return require(m)end
+  deps={instance=use(lib.Client.InstancingCmds),zones=use(lib.Util.ChristmasRngZones),
+   unlocked=use(lib.Client.InstanceZoneCmds),weather=use(lib.Util.ChristmasRngWeather),
+   world=use(lib.Types.ChristmasRng.World),player=game:GetService("Players").LocalPlayer}
+  return deps
+ end
+ function feature.IsPriority()
+  if not enabled then return false end
+  local a=dependencies()
+  return a.instance.GetInstanceID()=="ChristmasRng" and a.unlocked.IsUnlocked(2)==true
+   and a.weather.Active(2)~=nil and a.weather.Strength(a.player,"RollFaster")>=2
+ end
+ function feature.duy(on)
+  enabled=on==true
+  if not enabled or worker then return end
+  worker=task.defer(function()
+   while enabled do
+    local ok,problem=pcall(function()
+     if not feature.IsPriority() then return end
+     local a=dependencies()
+     local instance=a.instance.Get()
+     local character=a.player.Character
+     local root=character and character:FindFirstChild("HumanoidRootPart")
+     local landing=instance and a.world.ZoneTeleport(instance.model,2)
+     if enabled and root and not root.Anchored and landing and a.zones.ZoneAt(a.player)~=2 then
+      root.CFrame=landing.CFrame+Vector3.new(0,3,0)
+     end
+    end)
+    feature.lastError=not ok and tostring(problem) or nil
+    task.wait(0.5)
+   end
+   worker=nil
+  end)
+ end
+ return {AutoPeppermintSpeed=feature}
+end
 local api={}
-api.Defaults={FarmAutoTap=true,FarmInfinityPetSpeed=true,FarmFastFarm=true,
+api.Defaults={FarmAutoTap=false,FarmInfinityPetSpeed=true,FarmFastFarm=false,
  FarmAutoCollectOrb=true,OptimizeDisableLootBoxes=true,OptimizeDisableObjects=true,
  OptimizeSuper=true,AutoOpenGifts=true,AutoClaimFreeGift=true,AutoEquipEnchant=true,
- WebhookEnabled=true,MailAutoClaim=true}
+ WebhookEnabled=true,MailAutoClaim=true,AutoPeppermintSpeed=true}
 local loaded,all={},{}
 local hidden=setmetatable({},{__mode="k"})
 local uiConnections={}
@@ -1890,9 +1934,13 @@ end
 function api.Configure(config,gui)
  config=config or {}
  protectedGui=gui
- for _,name in ipairs({"farm","automatic","mail","webhook","optimize"}) do
+ for _,name in ipairs({"farm","automatic","mail","webhook","optimize","peppermint"}) do
   loaded[name]=moduleFactories[name]()
   for flag,feature in pairs(loaded[name]) do all[flag]=feature end
+ end
+ -- Event farming is handled by Auto Break Chest. Retire background tap/fast-farm flags.
+ for _,flag in ipairs({"FarmAutoTap","FarmFastFarm"}) do
+  all[flag].duy=function() end
  end
  local wanted=config.enchants or {"Explosive","Strong Pets","Strong Pets","Criticals","Criticals"}
  all.AutoEquipEnchant.clear()
