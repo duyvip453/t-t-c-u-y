@@ -1079,6 +1079,7 @@ end
 moduleFactories.optimize=function()
 local features = {}
 local lighting = game:GetService("Lighting")
+local soundService = game:GetService("SoundService")
 local players = game:GetService("Players")
 local localPlayer = players.LocalPlayer
 local tweenService = game:GetService("TweenService")
@@ -1088,6 +1089,7 @@ local previous = environment.DuyDuy209Optimize
 if type(previous) == "table" and type(previous.stop) == "function" then pcall(previous.stop) end
 local session = type(previous) == "table" and type(previous.session) == "table" and previous.session or {}
 session.renderOwners = session.renderOwners or {}
+session.sceneRecovery = session.sceneRecovery or {}
 if session.renderDisabled == nil then session.renderDisabled = false end
 local controller = {active=true, session=session, renderError=false, refreshEvent=false}
 local connections = {}
@@ -1100,8 +1102,13 @@ controller.metrics=metrics
 local visualBindings={}
 local visualGeneration=0
 local syncItemPopups
+local sceneVault
+local parkedGeometry={}
+local parkedParents={}
+local effectGuards={}
+metrics.parked,metrics.restored,metrics.restoreFailed=0,0,0
 
--- Chỉ thay đổi hiển thị cục bộ; không xóa instance hay thay đổi dữ liệu game.
+-- Port rank/setting.lua 0381261: giữ geometry gốc để Off có thể trả lại.
 local states = {
     lootBoxes = false,
     objects = false,
@@ -1276,24 +1283,35 @@ local function isFolderDisabled(name)
 end
 
 -- Chọn thuộc tính hiển thị cần đổi theo loại instance.
+-- Same shared property tables as rank; avoid allocating a table per scanned part.
+local hiddenPart={{"LocalTransparencyModifier",1}}
+local hiddenSuperPart={{"LocalTransparencyModifier",1},{"CastShadow",false},
+    {"Material",Enum.Material.Plastic},{"Reflectance",0}}
+local hiddenTexture={{"Transparency",1}}
+local hiddenSound={{"Volume",0}}
+local hiddenSky={{"CelestialBodiesShown",false},{"StarCount",0}}
+local hiddenAtmosphere={{"Density",0},{"Haze",0},{"Glare",0}}
+local hiddenParticles={{"Enabled",false},{"Transparency",invisibleParticles}}
+local hiddenPortalParticles={{"Rate",0},{"Transparency",invisibleParticles}}
+local hiddenEffect={{"Enabled",false}}
 local function getHiddenProperties(instance)
     if instance:IsA("BasePart") then
-        return states.super and {{"LocalTransparencyModifier",1},{"CastShadow",false}}
-            or {{"LocalTransparencyModifier",1}}
+        return states.super and hiddenSuperPart or hiddenPart
     elseif instance:IsA("Decal") or instance:IsA("Texture") then
-        return { { "Transparency", 1 } }
+        return hiddenTexture
     elseif instance:IsA("Sound") and states.super then
-        return {{"Volume",0}}
+        return hiddenSound
     elseif instance:IsA("Sky") then
-        return {{"CelestialBodiesShown",false},{"StarCount",0}}
+        return hiddenSky
     elseif instance:IsA("Atmosphere") then
-        return {
-            { "Density", 0 },
-            { "Haze", 0 },
-            { "Glare", 0 },
-        }
+        return hiddenAtmosphere
     elseif instance:IsA("ParticleEmitter") then
-        return { { "Enabled", false }, { "Transparency", invisibleParticles } }
+        -- Portal dùng Enabled làm trạng thái sẵn sàng: chỉ ngăn phát hạt.
+        local teleports=instance.Parent and instance.Parent.Parent
+        if states.super and instance.Name=="sparkles" and teleports and teleports.Name=="Teleports" then
+            return hiddenPortalParticles
+        end
+        return hiddenParticles
     elseif instance:IsA("Trail")
         or instance:IsA("Beam") or instance:IsA("BillboardGui")
         or instance:IsA("SurfaceGui") or instance:IsA("Highlight")
@@ -1301,7 +1319,7 @@ local function getHiddenProperties(instance)
         or instance:IsA("Sparkles") or instance:IsA("PostEffect")
         or instance:IsA("Clouds") or instance:IsA("PointLight")
         or instance:IsA("SpotLight") or instance:IsA("SurfaceLight") then
-        return { { "Enabled", false } }
+        return hiddenEffect
     end
     return nil
 end
@@ -1357,6 +1375,150 @@ local function setLocalHidden(instance, hidden)
     end
     applyProperties(instance, desired)
 end
+
+-- [EVENT-RANK-SCENE] Rank scenery rules, with active instance dependencies retained.
+local requiredZoneBranches={INTERACT=true,PERSISTENT=true,SPAWNS=true,PARTS=true,PARTS_LOD=true}
+local requiredSceneryChildren={Ground=true,GROUND=true,TradingPlazaPortal=true}
+local protectedGeometryNames={
+    "zone","spawn","tele","bound","trigger","portal","egg","gate","break",
+    "chest","dotted","marker","landing","center","prompt","interact","merchant",
+    "machine","orb","sign","ground","floor","wall","collision","limit","pad",
+    "station","collect","elf","safety","weather",
+}
+local function isMapZone(instance)
+    local root=instance and instance.Parent
+    return root~=nil and root.Parent==workspace and root.Name:match("^Map%d*$")~=nil
+end
+local function canParkGeometry(instance)
+    if not states.super or not instance:IsDescendantOf(workspace) then return false end
+    local parent=instance.Parent
+    if not parent then return false end
+    -- Exact rank exterior roots; never move __THINGS, Instances, actors or loot folders.
+    if parent==workspace and (instance:IsA("Folder") or instance:IsA("Model")) then
+        local name=instance.Name
+        return name=="ALWAYS_RENDERING" or name:match("^ALWAYS_RENDERING_%d+$")~=nil
+            or name:match("^Border%d+$")~=nil or name:match("^FlyBorder%d+$")~=nil
+            or name=="PSX Hall" or name=="PSX Portal"
+    end
+    if isMapZone(parent) then return not requiredZoneBranches[instance.Name] end
+    if (parent.Name=="PARTS" or parent.Name=="PARTS_LOD") and isMapZone(parent.Parent) then
+        return not requiredSceneryChildren[instance.Name]
+    end
+    -- ChristmasRng World/MachineCmds look up live markers under instance.model.
+    -- Only rank's anchored, non-colliding decorative leaf rule is allowed there.
+    if not instance:IsA("BasePart") or not instance.Anchored or instance.CanCollide
+        or #instance:GetChildren()>0 then return false end
+    local underMap=false
+    local node=instance
+    while node and node~=workspace do
+        if node.Name:match("^Map%d*$") then underMap=true end
+        local lower=string.lower(node.Name)
+        for _,word in ipairs(protectedGeometryNames)do
+            if lower:find(word,1,true)then return false end
+        end
+        local model=node.Parent
+        if model and model:IsA("Model") and model.PrimaryPart==node then return false end
+        node=model
+    end
+    return underMap
+end
+local function clearParentRecord(parent)
+    local record=parkedParents[parent]
+    if not record then return end
+    parkedParents[parent]=nil
+    for _,connection in ipairs(record.connections)do pcall(function()connection:Disconnect()end)end
+end
+local function forgetParked(instance)
+    local parent=parkedGeometry[instance]
+    if not parent then return end
+    parkedGeometry[instance]=nil
+    metrics.parked-=1
+    local record=parkedParents[parent]
+    if record then
+        record.children[instance]=nil
+        if not next(record.children)then clearParentRecord(parent)end
+    end
+end
+local function parkGeometry(instance)
+    if not canParkGeometry(instance)then return false end
+    if not sceneVault then
+        sceneVault=Instance.new("Folder")
+        sceneVault.Name="DuyDuyEventSceneVault"
+        sceneVault.Parent=game:GetService("ReplicatedStorage")
+    end
+    local parent=instance.Parent
+    local record=parkedParents[parent]
+    if not record then
+        record={children={},connections={}}
+        parkedParents[parent]=record
+        local function unload()
+            if parent:IsDescendantOf(workspace) or parent==workspace then return end
+            -- The game unloaded the original scene; do not retain its decorations forever.
+            for child in pairs(record.children)do
+                if child.Parent==sceneVault then pcall(function()child:Destroy()end)end
+                forgetParked(child)
+            end
+        end
+        record.connections[1]=parent.AncestryChanged:Connect(function()task.defer(unload)end)
+        record.connections[2]=parent.Destroying:Connect(function()
+            for child in pairs(record.children)do
+                if child.Parent==sceneVault then pcall(function()child:Destroy()end)end
+                forgetParked(child)
+            end
+        end)
+    end
+    -- Mark before reparent: DescendantRemoving must not restore this object's properties.
+    parkedGeometry[instance]=parent
+    record.children[instance]=true
+    local ok=pcall(function()instance.Parent=sceneVault end)
+    if ok and instance.Parent==sceneVault then metrics.parked+=1;return true end
+    parkedGeometry[instance]=nil;record.children[instance]=nil
+    if not next(record.children)then clearParentRecord(parent)end
+    metrics.failed+=1
+    return false
+end
+local function restoreGeometry()
+    for instance,parent in pairs(parkedGeometry)do
+        local ok=pcall(function()
+            if instance.Parent==sceneVault then
+                if parent==workspace or parent:IsDescendantOf(workspace)then instance.Parent=parent
+                else instance:Destroy()end
+            end
+            assert(instance.Parent~=sceneVault,"Scene restore rejected")
+        end)
+        if ok then metrics.restored+=1;forgetParked(instance)
+        else metrics.restoreFailed+=1 end
+    end
+    if sceneVault and not next(parkedGeometry)then
+        pcall(function()sceneVault:Destroy()end);sceneVault=nil
+    end
+    -- Preserve failed restores across re-exec; retry on Off/Stop, never block other workers.
+    session.sceneRecovery[controller]=next(parkedGeometry) and restoreGeometry or nil
+end
+for _,recover in pairs(session.sceneRecovery)do pcall(recover)end
+local function removeEffectGuard(instance)
+    local guard=effectGuards[instance]
+    if not guard then return end
+    effectGuards[instance]=nil
+    for _,connection in ipairs(guard)do pcall(function()connection:Disconnect()end)end
+end
+local function guardReactivatedEffect(instance)
+    if effectGuards[instance]then return end
+    if not (instance:IsA("ParticleEmitter") or instance:IsA("Trail") or instance:IsA("Beam")
+        or instance:IsA("Light") or instance:IsA("PostEffect"))then return end
+    local desired=getHiddenProperties(instance)
+    if not desired or desired[1][1]~="Enabled"then return end
+    local guard={}
+    effectGuards[instance]=guard
+    guard[1]=instance:GetPropertyChangedSignal("Enabled"):Connect(function()
+        if controller.active and states.super and instance.Enabled then pcall(setLocalHidden,instance,true)end
+    end)
+    guard[2]=instance.Destroying:Connect(function()removeEffectGuard(instance)end)
+end
+local function clearEffectGuards()
+    for instance in pairs(effectGuards)do removeEffectGuard(instance)end
+end
+-- [EVENT-RANK-SCENE] END
 
 -- Nhận diện các instance thuộc nhóm hiệu ứng hiển thị.
 local function isWorldEffect(instance)
@@ -1440,6 +1602,9 @@ local function applyGlobalSettings()
         values.EnvironmentDiffuseScale, values.EnvironmentSpecularScale = 0, 0
     end
     applyProperties(lighting, values)
+    applyProperties(soundService,states.super and {
+        AmbientReverb=Enum.ReverbType.NoReverb,DopplerScale=0,AcousticSimulationEnabled=false,
+    } or {})
     local ok, rendering = pcall(function() return settings().Rendering end)
     if ok then
         applyProperties(rendering, states.super and {
@@ -1449,7 +1614,10 @@ local function applyGlobalSettings()
     end
     local got, userSettings = pcall(function() return UserSettings():GetService("UserGameSettings") end)
     if got then
-        applyProperties(userSettings, states.super and {SavedQualityLevel=Enum.SavedQualitySetting.QualityLevel1} or {})
+        applyProperties(userSettings, states.super and {
+            SavedQualityLevel=Enum.SavedQualitySetting.QualityLevel1,
+            ReducedMotion=true,VignetteEnabled=false,
+        } or {})
     end
 end
 
@@ -1482,6 +1650,11 @@ end
 local function processOne(instance)
     -- Lighting có bộ thuộc tính toàn cục riêng, không phục hồi trong lượt quét cảnh.
     if instance == lighting then return end
+    if sceneVault and instance:IsDescendantOf(sceneVault)then return end
+    if states.super then
+        if parkGeometry(instance)then return end
+        guardReactivatedEffect(instance)
+    end
     if states.objects and not states.super and instance:IsA("BasePart") then
         local object = getZoneObject(instance)
         if object then ensureObjectBox(object) end
@@ -1517,7 +1690,7 @@ local function startProcessing()
                 end)
                 metrics.processed+=1
                 -- A property failure on one node must not skip its entire subtree.
-                if walk then
+                if walk and (not sceneVault or object.Parent~=sceneVault) then
                     local got,children=pcall(function()return object:GetChildren()end)
                     if got and #children>0 then scanStack[#scanStack+1]={items=children,index=1} end
                     if not got then metrics.failed+=1 end
@@ -1560,6 +1733,8 @@ local function watchRoots()
     end
     connections[#connections+1]=workspace.DescendantRemoving:Connect(function(instance)
         if objectBoxes[instance] then pcall(removeObjectBox,instance) end
+        if parkedGeometry[instance] or (sceneVault and instance:IsDescendantOf(sceneVault))then return end
+        removeEffectGuard(instance)
         if originals[instance] then
             -- Trả thuộc tính ngay khi object rời scope, không giữ object đã bị game dọn.
             pcall(applyProperties,instance,{})
@@ -1705,7 +1880,10 @@ end
 local function updateState(key, enabled)
     if not controller.active then return end
     enabled = enabled == true
-    if states[key] == enabled then return end
+    if states[key] == enabled then
+        if key=="super" and not enabled then restoreGeometry()end
+        return
+    end
     states[key] = enabled
     if key == "objects" or key == "super" then
         if states.objects and not states.super then
@@ -1719,7 +1897,12 @@ local function updateState(key, enabled)
         controller.refreshEvent = not enabled
         requestRendering("super", enabled)
         syncItemPopups()
-        if enabled then startNativeVisuals() else restoreNativeVisuals() end
+        if enabled then startNativeVisuals()
+        else
+            clearEffectGuards()
+            restoreNativeVisuals()
+            restoreGeometry()
+        end
     end
     refreshVisuals()
 end
@@ -1806,10 +1989,12 @@ features.OptimizeFpsLimit = {
 
 controller.states=states
 controller.stop=function()
-    if not controller.active then return end
+    if not controller.active then restoreGeometry();return end
     states.super,states.objects,states.lootBoxes=false,false,false
     restoreNativeVisuals()
     disconnectWatches()
+    clearEffectGuards()
+    restoreGeometry()
     if damageConnection then damageConnection:Disconnect();damageConnection=nil end
     for object in pairs(objectBoxes) do pcall(removeObjectBox,object) end
     for instance in pairs(originals) do pcall(applyProperties,instance,{}) end
