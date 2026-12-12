@@ -823,6 +823,7 @@ local eventOptions = { "Huge", "Titanic", "Gargantuan" }
 local selected = {}
 local webhookUrl = ""
 local watchJob
+local webhookRevision=0
 -- Giữ URL ảnh đã tra theo ID asset Roblox.
 local thumbnails = {}
 
@@ -932,12 +933,15 @@ end
 
 -- Lấy kho đã tải làm mốc rồi chỉ báo lượng pet tăng sau đó.
 local function watchDrops()
-    local previous, previousContainer
+    local previous, previousContainer,previousRevision
     while true do
-        local current, container = readPets()
+        local revision=webhookRevision
+        local current,container
+        if webhookUrl~="" and next(selected) then current,container=readPets()end
         if current then
-            local baseline = container == previousContainer and previous
+            local baseline = revision==previousRevision and container == previousContainer and previous
             previous, previousContainer = current, container
+            previousRevision=revision
             if baseline then
                 for key, record in pairs(current) do
                     local oldAmount = baseline[key] and baseline[key].amount or 0
@@ -948,7 +952,7 @@ local function watchDrops()
                 end
             end
         else
-            previous, previousContainer = nil, nil
+            previous, previousContainer,previousRevision = nil, nil, nil
         end
         task.wait(1)
     end
@@ -957,8 +961,13 @@ end
 -- Xuất chức năng cấu hình và bật webhook báo pet.
 features.WebhookEnabled = {
     getOptions = function() return table.clone(eventOptions) end,
-    setUrl = function(value) webhookUrl = value:match("^%s*(.-)%s*$") end,
+    setUrl = function(value)
+        local url=value:match("^%s*(.-)%s*$")
+        if webhookUrl~=url then webhookRevision+=1 end
+        webhookUrl=url
+    end,
     setSelection = function(values)
+        webhookRevision+=1
         selected = {}
         for _, value in ipairs(values or {}) do selected[value] = true end
     end,
@@ -1106,7 +1115,13 @@ local sceneVault
 local parkedGeometry={}
 local parkedParents={}
 local effectGuards={}
+local parkScopes=setmetatable({}, {__mode="k"})
+local maintenance,maintenancePending={},setmetatable({}, {__mode="k"})
+local maintenanceFirst,maintenanceLast=1,0
+local startProcessing,restoreGeometry
+local restoreProducing=false
 metrics.parked,metrics.restored,metrics.restoreFailed=0,0,0
+metrics.sceneQueued,metrics.maxStepMs,metrics.yields=0,0,0
 
 -- Port rank/setting.lua 0381261: giữ geometry gốc để Off có thể trả lại.
 local states = {
@@ -1391,8 +1406,20 @@ local function isMapZone(instance)
 end
 local function canParkGeometry(instance)
     if not states.super or not instance:IsDescendantOf(workspace) then return false end
+    if not(instance:IsA("BasePart") or instance:IsA("Folder") or instance:IsA("Model"))then return false end
     local parent=instance.Parent
     if not parent then return false end
+    if parkScopes[instance]then return false end
+    -- A large decorative root stays in place. Only its small static pieces move.
+    local ancestor=parent
+    while ancestor and ancestor~=workspace do
+        if parkScopes[ancestor]then
+            if instance:IsA("Folder") or instance:IsA("Model")then return true end
+            return instance:IsA("BasePart") and instance.Anchored
+                and not(parent:IsA("Model") and parent.PrimaryPart==instance)
+        end
+        ancestor=ancestor.Parent
+    end
     -- Exact rank exterior roots; never move __THINGS, Instances, actors or loot folders.
     if parent==workspace and (instance:IsA("Folder") or instance:IsA("Model")) then
         local name=instance.Name
@@ -1439,8 +1466,74 @@ local function forgetParked(instance)
         if not next(record.children)then clearParentRecord(parent)end
     end
 end
+local function finishSceneCleanup()
+    if not next(parkedGeometry)then
+        if sceneVault then pcall(function()sceneVault:Destroy()end);sceneVault=nil end
+        table.clear(parkScopes)
+        session.sceneRecovery[controller]=nil
+    else session.sceneRecovery[controller]=restoreGeometry end
+end
+local function enqueueMaintenance(kind,instance,parent)
+    if maintenancePending[instance]==kind then return end
+    maintenanceLast+=1
+    maintenance[maintenanceLast]={kind=kind,instance=instance,parent=parent}
+    maintenancePending[instance]=kind
+    metrics.sceneQueued+=1
+    if startProcessing then startProcessing()end
+end
+local function queueSceneItems(kind,children,parent)
+    task.defer(function()
+        local count=0
+        for child in pairs(children)do
+            if kind=="restore" and controller.active and states.super then break end
+            enqueueMaintenance(kind,child,parent or parkedGeometry[child])
+            count+=1
+            if count%16==0 then runService.Heartbeat:Wait()end
+        end
+        if kind=="restore"then restoreProducing=false end
+        finishSceneCleanup()
+    end)
+end
+local function processMaintenance(entry)
+    local instance,parent=entry.instance,entry.parent
+    if not parent or parkedGeometry[instance]~=parent then return end
+    if entry.kind=="restore"then
+        if controller.active and states.super then return end
+        if instance.Parent==sceneVault then
+            if parent==workspace or parent:IsDescendantOf(workspace)then instance.Parent=parent
+            else instance:Destroy()end
+        end
+        assert(instance.Parent~=sceneVault,"Scene restore rejected")
+        metrics.restored+=1
+    else
+        if parent==workspace or parent:IsDescendantOf(workspace)then return end
+        if instance.Parent==sceneVault then instance:Destroy()end
+        assert(instance.Parent~=sceneVault,"Scene cleanup rejected")
+    end
+    forgetParked(instance)
+    finishSceneCleanup()
+end
+local function isSmallSceneBranch(root)
+    -- Bound the number of descendants affected by ONE synchronous Parent write.
+    -- A single engine call cannot be interrupted by a time budget.
+    local stack={root}
+    local count=0
+    while #stack>0 do
+        local node=table.remove(stack)
+        count+=1
+        if count>16 then return false end
+        local children=node:GetChildren()
+        if #children+#stack+count>16 then return false end
+        for _,child in ipairs(children)do stack[#stack+1]=child end
+    end
+    return true
+end
 local function parkGeometry(instance)
     if not canParkGeometry(instance)then return false end
+    if not isSmallSceneBranch(instance)then
+        if instance:IsA("Model") or instance:IsA("Folder")then parkScopes[instance]=true end
+        return false
+    end
     if not sceneVault then
         sceneVault=Instance.new("Folder")
         sceneVault.Name="DuyDuyEventSceneVault"
@@ -1453,18 +1546,11 @@ local function parkGeometry(instance)
         parkedParents[parent]=record
         local function unload()
             if parent:IsDescendantOf(workspace) or parent==workspace then return end
-            -- The game unloaded the original scene; do not retain its decorations forever.
-            for child in pairs(record.children)do
-                if child.Parent==sceneVault then pcall(function()child:Destroy()end)end
-                forgetParked(child)
-            end
+            queueSceneItems("unload",record.children,parent)
         end
         record.connections[1]=parent.AncestryChanged:Connect(function()task.defer(unload)end)
         record.connections[2]=parent.Destroying:Connect(function()
-            for child in pairs(record.children)do
-                if child.Parent==sceneVault then pcall(function()child:Destroy()end)end
-                forgetParked(child)
-            end
+            queueSceneItems("unload",record.children,parent)
         end)
     end
     -- Mark before reparent: DescendantRemoving must not restore this object's properties.
@@ -1477,23 +1563,11 @@ local function parkGeometry(instance)
     metrics.failed+=1
     return false
 end
-local function restoreGeometry()
-    for instance,parent in pairs(parkedGeometry)do
-        local ok=pcall(function()
-            if instance.Parent==sceneVault then
-                if parent==workspace or parent:IsDescendantOf(workspace)then instance.Parent=parent
-                else instance:Destroy()end
-            end
-            assert(instance.Parent~=sceneVault,"Scene restore rejected")
-        end)
-        if ok then metrics.restored+=1;forgetParked(instance)
-        else metrics.restoreFailed+=1 end
-    end
-    if sceneVault and not next(parkedGeometry)then
-        pcall(function()sceneVault:Destroy()end);sceneVault=nil
-    end
-    -- Preserve failed restores across re-exec; retry on Off/Stop, never block other workers.
-    session.sceneRecovery[controller]=next(parkedGeometry) and restoreGeometry or nil
+restoreGeometry=function()
+    finishSceneCleanup()
+    if restoreProducing or not next(parkedGeometry)then return end
+    restoreProducing=true
+    queueSceneItems("restore",parkedGeometry)
 end
 for _,recover in pairs(session.sceneRecovery)do pcall(recover)end
 local function removeEffectGuard(instance)
@@ -1649,10 +1723,10 @@ end
 
 local function processOne(instance)
     -- Lighting có bộ thuộc tính toàn cục riêng, không phục hồi trong lượt quét cảnh.
-    if instance == lighting then return end
-    if sceneVault and instance:IsDescendantOf(sceneVault)then return end
+    if instance == lighting then return false end
+    if sceneVault and instance:IsDescendantOf(sceneVault)then return false end
     if states.super then
-        if parkGeometry(instance)then return end
+        if parkGeometry(instance)then return true end
         guardReactivatedEffect(instance)
     end
     if states.objects and not states.super and instance:IsA("BasePart") then
@@ -1660,6 +1734,7 @@ local function processOne(instance)
         if object then ensureObjectBox(object) end
     end
     setLocalHidden(instance, shouldHide(instance))
+    return false
 end
 
 local function refreshEventVisuals()
@@ -1668,25 +1743,46 @@ local function refreshEventVisuals()
     if feature and type(feature.refresh) == "function" then feature.refresh() end
 end
 
-local function startProcessing()
+startProcessing=function()
     if processing then return end
     processing = true
     task.defer(function()
+        -- Start on the next Heartbeat too: a restarted worker must not add a
+        -- second scene mutation to the frame that just finished its predecessor.
+        metrics.yields+=1
+        runService.Heartbeat:Wait()
         local lastError
-        while controller.active and (first <= last or #scanStack>0) do
+        while maintenanceFirst<=maintenanceLast or (controller.active and (first <= last or #scanStack>0)) do
             local began=os.clock()
-            local deadline = os.clock()+0.00075
-            for step=1,64 do
+            local deadline = began+0.0005
+            for step=1,12 do
                 if os.clock()>=deadline then break end
+                if maintenanceFirst<=maintenanceLast then
+                    local entry=maintenance[maintenanceFirst]
+                    maintenance[maintenanceFirst]=nil;maintenanceFirst+=1
+                    if maintenancePending[entry.instance]==entry.kind then maintenancePending[entry.instance]=nil end
+                    metrics.sceneQueued-=1
+                    local stepAt=os.clock()
+                    local success,problem=pcall(processMaintenance,entry)
+                    metrics.maxStepMs=math.max(metrics.maxStepMs,(os.clock()-stepAt)*1000)
+                    if not success then
+                        metrics.failed+=1;metrics.restoreFailed+=1;metrics.lastError=tostring(problem)
+                        session.sceneRecovery[controller]=restoreGeometry
+                    end
+                    break -- At most one scene mutation per Heartbeat, including restore/unload.
+                end
+                if not controller.active then break end
                 local object,walk
                 if first<=last and (step%4==1 or #scanStack==0) then
                     local entry=queue[first];queue[first]=nil;first+=1
                     object=entry.instance;pending[object]=nil
                 else object=nextScan();walk=object~=nil end
                 if not object then break end
+                local stepAt=os.clock()
                 local ok, problem=pcall(function()
-                    if object.Parent then processOne(object)
+                    if object.Parent then return processOne(object)
                     elseif originals[object] then applyProperties(object,{}) end
+                    return false
                 end)
                 metrics.processed+=1
                 -- A property failure on one node must not skip its entire subtree.
@@ -1700,10 +1796,17 @@ local function startProcessing()
                     lastError=tostring(problem)
                     if metrics.failed<=5 then warn("[Optimize] Skipped object: " .. lastError) end
                 end
+                metrics.maxStepMs=math.max(metrics.maxStepMs,(os.clock()-stepAt)*1000)
+                if ok and problem==true then break end
             end
             metrics.maxChunkMs=math.max(metrics.maxChunkMs,(os.clock()-began)*1000)
-            if first<=last or #scanStack>0 then runService.Heartbeat:Wait() end
+            if maintenanceFirst<=maintenanceLast or (controller.active and (first<=last or #scanStack>0))then
+                metrics.yields+=1
+                runService.Heartbeat:Wait()
+            end
         end
+        table.clear(maintenance);table.clear(maintenancePending)
+        maintenanceFirst,maintenanceLast=1,0
         table.clear(queue);table.clear(pending);table.clear(scanStack)
         first,last,processing=1,0,false
         if controller.active and controller.refreshEvent and not states.super then
