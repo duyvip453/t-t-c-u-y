@@ -908,10 +908,13 @@ local function createRulesInput(id,caption,key)
     box.TextWrapped=true
     box.MultiLine=true
     box.ClearTextOnFocus=false
-    box.Text="[]"
-    box.PlaceholderText='[{"id":"RollFaster","tier":1}]'
+    local shortKey=({craftPotions="craftPotion",usePotions="usePotion",useDice="useDice",diceTable="diceTable"})[key]
+    local initialRules=launchConfig[shortKey] or {}
+    local initialText=next(initialRules)==nil and "[]" or game:GetService("HttpService"):JSONEncode(initialRules)
+    box.Text=initialText
+    box.PlaceholderText='["Roll Potion I"]'
     box.Parent=slot
-    local control={value="[]"}
+    local control={value=initialText}
     function control:Set(value)
         assert(type(value)=="string","Rules must be JSON text")
         self.value=value
@@ -948,6 +951,7 @@ local function finish()
     for id,value in pairs(settings.Defaults) do merged[id]=value end
     for _,entry in ipairs(registry:List()) do
         known[entry.id] = entry.type
+        if entry.type=="input" then merged[entry.id]=registry:Get(entry.id) end
         if features[entry.id]and features[entry.id].default~=nil then merged[entry.id]=features[entry.id].default end
     end
     local ok, problem = pcall(function()
@@ -1013,6 +1017,9 @@ local eventControls = {
     {id="EventAutoDiceTable",name="Auto Dice Table"},
 }
 for _,entry in ipairs(eventControls) do createToggle(entry.id,entry.name) end
+for _,entry in ipairs(eventControls) do
+    registry:Alias(entry.id:gsub("^Event",""),entry.id)
+end
 
 -- Hoàn tất: áp launcher hiện tại và hiện giao diện.
 return finish()
