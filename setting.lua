@@ -1081,12 +1081,11 @@ local features = {}
 local lighting = game:GetService("Lighting")
 local players = game:GetService("Players")
 local localPlayer = players.LocalPlayer
-local playerGui = localPlayer:WaitForChild("PlayerGui")
 local tweenService = game:GetService("TweenService")
 local runService = game:GetService("RunService")
 local environment = type(getgenv) == "function" and getgenv() or _G
 local previous = environment.DuyDuy209Optimize
-if type(previous) == "table" and type(previous.stop) == "function" then previous.stop() end
+if type(previous) == "table" and type(previous.stop) == "function" then pcall(previous.stop) end
 local session = type(previous) == "table" and type(previous.session) == "table" and previous.session or {}
 session.renderOwners = session.renderOwners or {}
 if session.renderDisabled == nil then session.renderDisabled = false end
@@ -1095,6 +1094,11 @@ local connections = {}
 local queue, pending = {}, setmetatable({}, {__mode="k"})
 local first, last = 1, 0
 local processing = false
+local scanStack={}
+local metrics={processed=0,failed=0,dropped=0,maxChunkMs=0,skippedFX=0,bindings=0}
+controller.metrics=metrics
+local visualBindings={}
+local visualGeneration=0
 local syncItemPopups
 
 -- Chỉ thay đổi hiển thị cục bộ; không xóa instance hay thay đổi dữ liệu game.
@@ -1278,6 +1282,8 @@ local function getHiddenProperties(instance)
             or {{"LocalTransparencyModifier",1}}
     elseif instance:IsA("Decal") or instance:IsA("Texture") then
         return { { "Transparency", 1 } }
+    elseif instance:IsA("Sound") and states.super then
+        return {{"Volume",0}}
     elseif instance:IsA("Sky") then
         return {{"CelestialBodiesShown",false},{"StarCount",0}}
     elseif instance:IsA("Atmosphere") then
@@ -1452,11 +1458,25 @@ local function anyVisual()
 end
 
 local function enqueue(instance, walk)
+    if walk then
+        scanStack[#scanStack+1]={items={instance},index=1}
+        return
+    end
     local existing = pending[instance]
     if existing then existing.walk = existing.walk or walk; return end
+    if last-first>=2048 then metrics.dropped+=1;return end
     last += 1
     local item = {instance=instance, walk=walk}
     pending[instance], queue[last] = item, item
+end
+local function nextScan()
+    while #scanStack>0 do
+        local frame=scanStack[#scanStack]
+        local item=frame.items[frame.index]
+        if item then frame.index+=1;return item end
+        scanStack[#scanStack]=nil
+    end
+    return nil
 end
 
 local function processOne(instance)
@@ -1480,33 +1500,38 @@ local function startProcessing()
     processing = true
     task.defer(function()
         local lastError
-        while controller.active and first <= last do
+        while controller.active and (first <= last or #scanStack>0) do
+            local began=os.clock()
             local deadline = os.clock()+0.00075
-            for _=1,64 do
-                if first>last or os.clock()>=deadline then break end
-                local entry=queue[first]
-                queue[first]=nil
-                first+=1
-                pending[entry.instance]=nil
-                local object=entry.instance
+            for step=1,64 do
+                if os.clock()>=deadline then break end
+                local object,walk
+                if first<=last and (step%4==1 or #scanStack==0) then
+                    local entry=queue[first];queue[first]=nil;first+=1
+                    object=entry.instance;pending[object]=nil
+                else object=nextScan();walk=object~=nil end
+                if not object then break end
                 local ok, problem=pcall(function()
-                    if object.Parent then
-                        processOne(object)
-                        if entry.walk then
-                            for _,child in ipairs(object:GetChildren()) do enqueue(child,true) end
-                        end
-                    elseif originals[object] then
-                        applyProperties(object,{})
-                    end
+                    if object.Parent then processOne(object)
+                    elseif originals[object] then applyProperties(object,{}) end
                 end)
+                metrics.processed+=1
+                -- A property failure on one node must not skip its entire subtree.
+                if walk then
+                    local got,children=pcall(function()return object:GetChildren()end)
+                    if got and #children>0 then scanStack[#scanStack+1]={items=children,index=1} end
+                    if not got then metrics.failed+=1 end
+                end
+                if not ok then metrics.failed+=1 end
                 if not ok and tostring(problem)~=lastError then
                     lastError=tostring(problem)
-                    warn("[Optimize] " .. lastError)
+                    if metrics.failed<=5 then warn("[Optimize] Skipped object: " .. lastError) end
                 end
             end
-            if first<=last then runService.Heartbeat:Wait() end
+            metrics.maxChunkMs=math.max(metrics.maxChunkMs,(os.clock()-began)*1000)
+            if first<=last or #scanStack>0 then runService.Heartbeat:Wait() end
         end
-        table.clear(queue);table.clear(pending)
+        table.clear(queue);table.clear(pending);table.clear(scanStack)
         first,last,processing=1,0,false
         if controller.active and controller.refreshEvent and not states.super then
             controller.refreshEvent = false
@@ -1516,40 +1541,116 @@ local function startProcessing()
 end
 
 local function disconnectWatches()
-    for _, connection in ipairs(connections) do connection:Disconnect() end
+    for _, connection in ipairs(connections) do pcall(function()connection:Disconnect()end) end
     table.clear(connections)
 end
 
 local function watchRoots()
     if #connections>0 or not anyVisual() then return end
-    for _, root in ipairs({workspace, lighting, playerGui}) do
+    for _, root in ipairs({workspace, lighting}) do
         connections[#connections+1]=root.DescendantAdded:Connect(function(instance)
             if not controller.active or not anyVisual() then return end
+            local ok,relevant=pcall(function()return originals[instance] or getHiddenProperties(instance)end)
+            if not ok then metrics.failed+=1;return end
+            if not relevant then return end
             -- DescendantAdded đã báo riêng từng node; không duyệt lại cả cây con.
             enqueue(instance,false)
             startProcessing()
         end)
     end
     connections[#connections+1]=workspace.DescendantRemoving:Connect(function(instance)
-        if objectBoxes[instance] then removeObjectBox(instance) end
+        if objectBoxes[instance] then pcall(removeObjectBox,instance) end
         if originals[instance] then
             -- Trả thuộc tính ngay khi object rời scope, không giữ object đã bị game dọn.
-            applyProperties(instance,{})
+            pcall(applyProperties,instance,{})
         end
     end)
 end
 
 -- Chỉ quét khi đổi trạng thái; xử lý theo lô, không quét lại toàn map mỗi frame.
 local function refreshVisuals()
+    table.clear(scanStack)
     if anyVisual() then
         watchRoots()
-        for _,root in ipairs({workspace,lighting,playerGui}) do enqueue(root,true) end
+        for _,root in ipairs({workspace,lighting}) do enqueue(root,true) end
     else
         disconnectWatches()
         for instance in pairs(originals) do enqueue(instance,false) end
     end
     applyGlobalSettings()
     startProcessing()
+end
+
+-- [EVENT-NATIVE-FX] Port the rank binding lifecycle, preserving native hit events.
+local function restoreNativeVisuals()
+    visualGeneration+=1
+    for i=#visualBindings,1,-1 do
+        local binding=visualBindings[i]
+        pcall(function()
+            if binding.environment[binding.name]==binding.replacement then
+                binding.environment[binding.name]=binding.original
+            end
+        end)
+        visualBindings[i]=nil
+    end
+    metrics.bindings=0
+end
+local function startNativeVisuals()
+    restoreNativeVisuals()
+    local generation=visualGeneration
+    task.defer(function()
+        local ok,problem=pcall(function()
+            local lib:any=assert(game:GetService("ReplicatedStorage"):WaitForChild("Library",10))
+            local function use(module:any):any return require(module) end
+            local frontend=use(lib.Client.BreakableFrontend)
+            local env=getfenv(frontend.Get)
+            if not controller.active or not states.super or visualGeneration~=generation then return end
+            local function bind(name,make)
+                local success=pcall(function()
+                    local original=env[name]
+                    if type(original)~="function" then return end
+                    local replacement=make(original)
+                    if not replacement then return end
+                    env[name]=replacement
+                    if env[name]==replacement then
+                        visualBindings[#visualBindings+1]={environment=env,name=name,
+                            original=original,replacement=replacement}
+                        metrics.bindings+=1
+                    end
+                end)
+                if not success then metrics.failed+=1 end
+            end
+            bind("AutoTapEffect",function(original)
+                return function(...)
+                    if controller.active and states.super then metrics.skippedFX+=1;return end
+                    return original(...)
+                end
+            end)
+            bind("playHitAnimation",function(original)
+                if not debug or type(debug.getupvalues)~="function" then return end
+                local event
+                for _,value in pairs(debug.getupvalues(original)) do
+                    if type(value)=="table" then
+                        local got,yes=pcall(function()
+                            return type(value.FireAsync)=="function" and type(value.Connect)=="function"
+                        end)
+                        if got and yes then
+                            if event then return end
+                            event=value
+                        end
+                    end
+                end
+                if not event then return end
+                return function(record,...)
+                    if not controller.active or not states.super then return original(record,...) end
+                    metrics.skippedFX+=1
+                    event:FireAsync(record)
+                    return nil
+                end
+            end)
+        end)
+        if not ok then metrics.failed+=1;metrics.nativeError=tostring(problem) end
+    end)
 end
 
 -- Đồng bộ tùy chọn Item Popups theo Super Optimize.
@@ -1611,28 +1712,37 @@ local function updateState(key, enabled)
             task.defer(connectObjectDamage)
         else
             if damageConnection then damageConnection:Disconnect(); damageConnection = nil end
-            for object in pairs(objectBoxes) do removeObjectBox(object) end
+            for object in pairs(objectBoxes) do pcall(removeObjectBox,object) end
         end
     end
     if key == "super" then
         controller.refreshEvent = not enabled
         requestRendering("super", enabled)
         syncItemPopups()
+        if enabled then startNativeVisuals() else restoreNativeVisuals() end
     end
     refreshVisuals()
+end
+local function safeUpdateState(key,on)
+    local ok,problem=pcall(updateState,key,on)
+    if not ok then
+        metrics.failed+=1
+        metrics.lastError=tostring(problem)
+        warn("[Optimize] Skipped failed operation: "..metrics.lastError)
+    end
 end
 
 -- Xuất toggle ẩn loot box và hiệu ứng liên quan.
 features.OptimizeDisableLootBoxes = {
     duy = function(enabled)
-        updateState("lootBoxes", enabled)
+        safeUpdateState("lootBoxes", enabled)
     end,
 }
 
 -- Xuất toggle thay vật thể trong zone bằng khối xám.
 features.OptimizeDisableObjects = {
     duy = function(enabled)
-        updateState("objects", enabled)
+        safeUpdateState("objects", enabled)
     end,
 }
 
@@ -1641,7 +1751,7 @@ features.OptimizeSuper = {
     requestRendering = requestRendering,
     duy = function(enabled, shared)
         if shared then controller.shared = shared end
-        updateState("super", enabled)
+        safeUpdateState("super", enabled)
     end,
 }
 
@@ -1698,12 +1808,13 @@ controller.states=states
 controller.stop=function()
     if not controller.active then return end
     states.super,states.objects,states.lootBoxes=false,false,false
+    restoreNativeVisuals()
     disconnectWatches()
     if damageConnection then damageConnection:Disconnect();damageConnection=nil end
-    for object in pairs(objectBoxes) do removeObjectBox(object) end
-    for instance in pairs(originals) do applyProperties(instance,{}) end
+    for object in pairs(objectBoxes) do pcall(removeObjectBox,object) end
+    for instance in pairs(originals) do pcall(applyProperties,instance,{}) end
     refreshEventVisuals()
-    table.clear(queue);table.clear(pending)
+    table.clear(queue);table.clear(pending);table.clear(scanStack)
     first,last=1,0
     requestRendering("super",false)
     syncItemPopups()
@@ -1904,7 +2015,9 @@ local function restoreGameUI()
   record.enabled:Disconnect();record.destroying:Disconnect()
  end
  table.clear(uiConnections)
- for gui,enabled in pairs(hidden) do if gui.Parent and gui.Enabled==false then gui.Enabled=enabled end end
+ for gui,enabled in pairs(hidden) do
+  pcall(function()if gui.Parent and gui.Enabled==false then gui.Enabled=enabled end end)
+ end
  table.clear(hidden)
 end
 local function suppressGameUI(on)
@@ -1925,8 +2038,18 @@ local function suppressGameUI(on)
    uiConnections[gui]=nil;hidden[gui]=nil
   end)
  end
- for _,gui in ipairs(pg:GetChildren()) do hide(gui) end
- uiAddedConnection=pg.ChildAdded:Connect(hide)
+ local function safeHide(gui)
+  local ok,problem=pcall(hide,gui)
+  if not ok then
+   local controller=getgenv().DuyDuy209Optimize
+   if controller and controller.metrics then
+    controller.metrics.failed+=1
+    controller.metrics.lastError=tostring(problem)
+   end
+  end
+ end
+ for _,gui in ipairs(pg:GetChildren()) do safeHide(gui) end
+ uiAddedConnection=pg.ChildAdded:Connect(safeHide)
 end
 function api.Stop()
  if antiAfkStop then antiAfkStop();antiAfkStop=nil end
@@ -1962,7 +2085,11 @@ function api.Configure(config,gui)
  all.WebhookEnabled.setSelection(webhook.events or {"Huge","Titanic","Gargantuan"})
  local super=all.OptimizeSuper
  local original=super.duy
- super.duy=function(on,shared) original(on,shared);suppressGameUI(on) end
+ super.duy=function(on,shared)
+  original(on,shared)
+  local ok,problem=pcall(suppressGameUI,on)
+  if not ok then warn("[Optimize] Skipped GUI operation: "..tostring(problem)) end
+ end
  if config.mode=="normal" then
   for id,feature in pairs(all) do
    if type(id)=="string" and id:match("^Optimize") and type(feature)=="table" and type(feature.duy)=="function" then
