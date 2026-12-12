@@ -190,6 +190,24 @@ local function observeRolls(api)
         end
     end)
 end
+-- [RNG-ENTRY] Startup barrier: native entry must finish before UI applies toggles.
+function features.EnterEvent(cancelled)
+    local instance=input.entryApi or eventDependencies().instance
+    local function ready()
+        local current=instance.Get()
+        return instance.GetInstanceID()=="ChristmasRng" and current and current.model
+            and current.model.Parent~=nil
+    end
+    if ready() then return true end
+    if stopped or cancelled and cancelled() then return false,"Startup cancelled" end
+    instance.Enter("ChristmasRng")
+    local deadline=clock()+30
+    while not stopped and not (cancelled and cancelled()) and clock()<deadline do
+        if ready() then return true end
+        (input.wait or task.wait)(0.2)
+    end
+    return false,stopped and "Startup cancelled" or "Christmas RNG entry was not confirmed within 30 seconds"
+end
 -- [RNG-ROLL] Dùng API gốc, giữ khóa/reveal/guard/cooldown; không sửa xác suất hoặc animation.
 local function rollStep(api)
     if api.instance.GetInstanceID()~="ChristmasRng" then return 1 end
