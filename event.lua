@@ -527,24 +527,45 @@ local function buyDiceStep()
     end
     return 5
 end
+local chestTargetUid,chestTargetModel,chestInstance
+local function clearChestTarget()
+    chestTargetUid,chestTargetModel,chestInstance=nil,nil,nil
+end
+local function isEventChest(target)
+    return target and target.model and target.model.Parent~=nil
+        and (target.id=="Mega Rng Chest" or table.find({"ChristmasRng Elf Chest",
+            "ChristmasRng Wreath Chest","ChristmasRng Bell Chest","ChristmasRng Present Chest"},target.id))
+end
 local function chestStep()
     local a=automationDependencies()
-    if not inEvent(a) then return 2 end
+    if not inEvent(a) then clearChestTarget();return 2 end
+    local currentInstance=a.base.instance.Get()
+    if chestInstance and chestInstance~=currentInstance then clearChestTarget() end
     local things=workspace:FindFirstChild("__THINGS")
     local folder=things and things:FindFirstChild("Breakables")
     if not folder then return 2 end
     local tapChest=getfenv(a.front.Get).forceClickBreakable
     assert(type(tapChest)=="function","Native chest tap unavailable")
+    local target=chestTargetUid and a.front.Get(chestTargetUid)
+    if chestTargetUid and (not isEventChest(target) or target.model~=chestTargetModel) then
+        clearChestTarget()
+        target=nil
+    end
+    if not target then
     for _,model in ipairs(folder:GetChildren()) do
         local uid=model:GetAttribute("BreakableUID")
-        local target=uid and a.front.Get(uid)
-        if target and target.model and (target.id=="Mega Rng Chest"
-            or table.find({"ChristmasRng Elf Chest","ChristmasRng Wreath Chest",
-                "ChristmasRng Bell Chest","ChristmasRng Present Chest"},target.id)) then
-            local position=target.position or target.model:GetPivot().Position
-            if approach(a,position,"chest") then tapChest(uid,false) end
-            return 0.5
+        local candidate=uid and a.front.Get(uid)
+        if isEventChest(candidate) then
+            chestTargetUid,chestTargetModel,chestInstance=uid,candidate.model,currentInstance
+            target=candidate
+            break
         end
+    end
+    end
+    if target then
+        local position=target.position or target.model:GetPivot().Position
+        if approach(a,position,"chest") then tapChest(chestTargetUid,false) end
+        return 0.5
     end
     return 2
 end
@@ -719,6 +740,7 @@ for flag,step in pairs({EventAutoOpenZone=openZoneStep,EventAutoCraftPotion=craf
     EventAutoBuyDice=buyDiceStep,EventAutoBreakChest=chestStep,EventAutoStation=stationStep,
     EventAutoCollectStationLoot=collectStationStep,EventAutoElfToday=elfStep}) do
     features[flag]={default=false,duy=function(on)
+        if flag=="EventAutoBreakChest" and not on then clearChestTarget() end
         if flag=="EventAutoCollectStationLoot" and on and not enabled[flag] then
             nextStationLoot=clock()+300
             lootZone=2
@@ -736,6 +758,7 @@ for flag,step in pairs({EventAutoOpenZone=openZoneStep,EventAutoCraftPotion=craf
 end
 function features.Stop()
     stopped=true
+    clearChestTarget()
     -- Để request native đang chờ hoàn tất và nhả khóa của game; không cancel giữa Invoke.
     for flag in pairs(jobs) do enabled[flag]=false end
     table.clear(jobs)
