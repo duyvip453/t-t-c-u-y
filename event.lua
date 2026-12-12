@@ -166,7 +166,8 @@ end
 -- ============================================================================
 -- [EVENT-NEW] Thêm từng feature ở đây khi đã xác minh cơ chế sự kiện mới.
 -- Giao diện toggle giữ contract features.Flag.duy(on, shared).
-local jobs,enabled={},{}
+local jobs={}
+local enabled:{[string]:boolean}={}
 local eventApi,rollConnection
 local nextRoll=0
 local priorityReader
@@ -232,9 +233,32 @@ local function rollStep(api)
     return ok and 0.2 or 1
 end
 -- [RNG-UPGRADE] Chỉ nút có prerequisite, chưa sở hữu và đủ tiền; rẻ trước, mỗi lần một nút.
+local progressZones
+local function progression(api,zones)
+    if not zones then
+        progressZones=progressZones or (input.automationApi and input.automationApi.zoneCmds)
+        if not progressZones then
+            local lib:any=assert(game:GetService("ReplicatedStorage"):WaitForChild("Library",10))
+            local function use(module:any):any return require(module) end
+            progressZones=use(lib.Client.InstanceZoneCmds)
+        end
+        zones=progressZones
+    end
+    local opened=1 -- Hub is zone 1, as on the event information panel.
+    for zone=2,5 do if zones.IsUnlocked(zone) then opened+=1 end end
+    local upgrades=0
+    for id,node in pairs(api.tree.All()) do
+        if not node.Root and api.upgrades.IsUnlocked(id) then upgrades+=1 end
+    end
+    return opened,upgrades
+end
 local function upgradeStep(api)
     if peppermintPriority() then return 1 end
     if api.instance.GetInstanceID()~="ChristmasRng" or not api.upgrades.IsLoaded() then return 2 end
+    if enabled.EventAutoOpenZone then
+        local zones,upgrades=progression(api)
+        if zones<3 and upgrades>=10 then return 1 end
+    end
     local best,price
     for id,node in pairs(api.tree.All()) do
         if not node.Root and not api.upgrades.IsUnlocked(id) and api.tree.CanBuy(api.player,id)
@@ -357,6 +381,9 @@ end
 local function openZoneStep()
     local a=automationDependencies()
     if not inEvent(a) then return 2 end
+    if not a.base.upgrades.IsLoaded() then return 2 end
+    local zones,upgrades=progression(a.base,a.zoneCmds)
+    if zones<3 and upgrades<10 then return 1 end
     local zone=a.zones.NextZone(function(id)return a.zoneCmds.IsUnlocked(id)end)
     if not zone then return 3 end
     local price=a.zones.PriceForZone(zone)
