@@ -300,6 +300,23 @@ features.EventAutoUpgrade={default=false,duy=function(on)setEventToggle("EventAu
 -- [RNG-AUTOMATION] Configuration is applied before toggles through the UI registry.
 local automation={craftPotions={},usePotions={},useDice={},diceTable={}}
 local automationApi
+local function diceId(name)
+    local normalized=name:gsub(string.char(194,160)," "):gsub("%s+"," "):match("^%s*(.-)%s*$"):lower()
+    local aliases={
+        ["lucky dice"]="Lucky Dice V3",["lucky dice i"]="Lucky Dice V3",
+        ["lucky dice 1"]="Lucky Dice V3",["lucky dice v3"]="Lucky Dice V3",
+        ["lucky dice ii"]="Lucky Dice II V3",["lucky dice 2"]="Lucky Dice II V3",
+        ["lucky dice ii v3"]="Lucky Dice II V3",
+        ["mega dice"]="Mega Lucky Dice V3",["mega dice i"]="Mega Lucky Dice V3",
+        ["mega dice 1"]="Mega Lucky Dice V3",["mega lucky dice"]="Mega Lucky Dice V3",
+        ["mega lucky dice i"]="Mega Lucky Dice V3",["mega lucky dice 1"]="Mega Lucky Dice V3",
+        ["mega lucky dice v3"]="Mega Lucky Dice V3",
+        ["mega dice ii"]="Mega Lucky Dice II V3",["mega dice 2"]="Mega Lucky Dice II V3",
+        ["mega lucky dice ii"]="Mega Lucky Dice II V3",["mega lucky dice 2"]="Mega Lucky Dice II V3",
+        ["mega lucky dice ii v3"]="Mega Lucky Dice II V3",
+    }
+    return aliases[normalized]
+end
 function features.ConfigureAutomation(value)
     assert(type(value)=="table","Automation config must be a table")
     for _,key in ipairs({"craftPotions","usePotions","useDice","diceTable"}) do
@@ -312,7 +329,7 @@ function features.ConfigureAutomation(value)
             assert(type(index)=="number" and index>=1 and index%1==0 and index<=#value[key],
                 key.." must be a contiguous array")
         end
-        for _,rule in ipairs(value[key] or {}) do
+        for index,rule in ipairs(value[key] or {}) do
             if type(rule)=="string" then rule={id=rule} end
             assert(type(rule)=="table" and type(rule.id)=="string","Each rule needs an id")
             local copy=table.clone(rule)
@@ -329,9 +346,9 @@ function features.ConfigureAutomation(value)
                     ["Rarity Potion"]="GoldRainbow",["Shiny Potion"]="Shiny"})[copy.id] or copy.id
                 if key=="craftPotions" then copy.amount=1 end
             else
-                copy.id=({["Lucky Dice"]="Lucky Dice V3",["Lucky Dice II"]="Lucky Dice II V3",
-                    ["Mega Dice"]="Mega Lucky Dice V3",["Mega Dice II"]="Mega Lucky Dice II V3",
-                    ["Mega Lucky Dice"]="Mega Lucky Dice V3",["Mega Lucky Dice II"]="Mega Lucky Dice II V3"})[copy.id] or copy.id
+                copy.id=assert(diceId(copy.id),
+                    ("%s[%d]: unknown dice %q. Use Lucky Dice / Lucky Dice II / Mega Lucky Dice / Mega Lucky Dice II")
+                        :format(key,index,rule.id))
             end
             assert(copy.enabled==nil or type(copy.enabled)=="boolean","enabled must be true/false")
             for _,field in ipairs({"tier","amount","keep"}) do
