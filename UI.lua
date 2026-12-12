@@ -608,7 +608,7 @@ scroll.Parent = panel
 -- [UI-10] INFORMATION — chỉ dựng nhãn; dữ liệu/tính toán nằm ở ST-INFO1/2.
 local informationLabels={}
 local informationBoxes={}
-local rowCounts={8,1}
+local rowCounts={8,8}
 for index=1,2 do
     local box = group(scroll,"Information"..index,(index-1)*352,0,336,0)
     box.AutomaticSize=Enum.AutomaticSize.Y
@@ -742,6 +742,22 @@ local function renderInfo2(data)
     end
     setText(left[8],"Eggs/h: "..(data.eggRate~=nil and formatNumber(data.eggRate) or "Wait..."))
 end
+local function renderEvent(data)
+    local right=informationLabels[2]
+    if data.outside then
+        for _,label in ipairs(right) do setText(label,"") end
+        setText(right[1],"Enter Christmas RNG")
+        return
+    end
+    setText(right[1],"Zones: "..data.zones.." / "..data.totalZones)
+    setText(right[2],"Coins: "..formatNumber(data.coin))
+    setText(right[3],"Upgrades: "..data.upgrades.." / "..data.totalUpgrades)
+    setText(right[4],"Station slots: "..data.stationUsed.." / "..data.stationSlots)
+    setText(right[5],"Rolls: "..formatNumber(data.rolls))
+    setText(right[6],"Luck: x"..formatNumber(data.luck))
+    setText(right[7],"Top rolls: "..(data.rollRank and "#"..data.rollRank or "Waiting for leaderboard"))
+    setText(right[8],"Top luck: "..(data.luckRank and "#"..data.luckRank or "Waiting for leaderboard"))
+end
 -- [UI-STATS-PETS] — thẻ theo key, chỉ sửa/chèn/xóa phần đã đổi.
 local cards={}
 local previousSignature
@@ -836,6 +852,7 @@ local function refreshStatistics()
     updateStatistic("Info1",statistics.ReadInfo1,renderInfo1)
     updateStatistic("Inventory",statistics.ReadInventory,renderInventory)
     updateStatistic("Info2",statistics.ReadInfo2,renderInfo2)
+    updateStatistic("Event",statistics.ReadEvent,renderEvent)
 end
 local function startStatistics()
     if statsJob then return end
@@ -851,6 +868,7 @@ local function startStatistics()
                     nextInfo=now+(visible and 2 or 10)
                     updateStatistic("Info1",statistics.ReadInfo1,renderInfo1)
                     updateStatistic("Info2",statistics.ReadInfo2,renderInfo2)
+                    updateStatistic("Event",statistics.ReadEvent,renderEvent)
                 end
                 if visible and now>=nextInventory then
                     nextInventory=now+5
@@ -895,30 +913,17 @@ end
 -- BACKGROUND SETTINGS: API qua registry, không tạo nút.
 local automationRules={craftPotions={},usePotions={},useDice={},diceTable={}}
 local function createRulesInput(id,caption,key)
-    local slot=group(list,id,0,0,338,100)
-    slot.LayoutOrder=#list:GetChildren()
-    text(slot,caption,4,2,330,28,true)
-    local box=Instance.new("TextBox")
-    box.Name="Rules"
-    box.Position=UDim2.fromOffset(4,34)
-    box.Size=UDim2.new(1,-8,0,58)
-    box.BackgroundColor3=Color3.fromRGB(245,245,245)
-    box.TextColor3=Color3.fromRGB(35,35,35)
-    box.TextSize=14
-    box.TextWrapped=true
-    box.MultiLine=true
-    box.ClearTextOnFocus=false
     local shortKey=({craftPotions="craftPotion",usePotions="usePotion",useDice="useDice",diceTable="diceTable"})[key]
     local initialRules=launchConfig[shortKey] or {}
     local initialText=next(initialRules)==nil and "[]" or game:GetService("HttpService"):JSONEncode(initialRules)
-    box.Text=initialText
-    box.PlaceholderText='["Roll Potion I"]'
-    box.Parent=slot
+
+
+
     local control={value=initialText}
     function control:Set(value)
         assert(type(value)=="string","Rules must be JSON text")
         self.value=value
-        box.Text=value
+
     end
     registry:Register(id,"input",control,function(value)
         local decoded=game:GetService("HttpService"):JSONDecode(value)
@@ -929,11 +934,7 @@ local function createRulesInput(id,caption,key)
         automationRules=candidate
     end,{name=caption,tab="Functions"})
     registered[#registered+1]=id
-    connections[#connections+1]=box.FocusLost:Connect(function()
-        local previous=control.value
-        local ok,problem=pcall(function()registry:Set(id,box.Text)end)
-        if not ok then control:Set(previous);warn("[Christmas RNG rules] "..tostring(problem)) end
-    end)
+
 end
 local function registerBackground(id,feature)
  local control={value=false}
@@ -1015,6 +1016,9 @@ local eventControls = {
     {id="EventAutoBuyDice",name="Auto Buy Dice"},
     {id="EventAutoUseDice",name="Auto Use Dice"},
     {id="EventAutoDiceTable",name="Auto Dice Table"},
+    {id="EventAutoStation",name="Auto Station"},
+    {id="EventAutoCollectStationLoot",name="Auto Collect Station Loot"},
+    {id="EventAutoElfToday",name="Auto Elf Today"},
 }
 for _,entry in ipairs(eventControls) do createToggle(entry.id,entry.name) end
 for _,entry in ipairs(eventControls) do
@@ -1029,3 +1033,4 @@ end
 local built, result = pcall(buildUI)
 if not built then stop(); error(result) end
 return result
+
