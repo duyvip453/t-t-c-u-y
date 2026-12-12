@@ -1,6 +1,6 @@
 -- duyvip453/t-t-c-u-y: local UI1.lua -> GitHub UI.lua.
--- Launcher: getgenv().DuyDuyConfig = {farm={fast=true},booth={sell=true}}
--- Sau khi nạp: getgenv().DuyDuyUI:Set("farm.fast",true/false)
+-- Launcher: getgenv().DuyDuyConfig = {mode="normal",toggles={MailAutoClaim=true}}
+-- Điều khiển nền qua flag registry; nút sự kiện mới khai báo tại UI-15.
 -- Mỗi lần chạy chỉ áp launcher hiện tại và mặc định; không đọc/ghi config cũ.
 -- MỤC LỤC (Ctrl+F theo mã):
 -- UI-00 Khởi chạy | UI-01 Registry | UI-02 Dịch vụ | UI-03 Tải event
@@ -10,7 +10,7 @@
 -- UI-14 Áp config lúc mở | UI-15 KHAI BÁO NÚT | UI-16 Khởi tạo có cleanup
 -- UI-STATS-INFO1/INFO2/PETS: render ba vùng; UI-STATS-WORKER: cập nhật/dọn.
 -- Tìm lỗi: cấu hình -> UI-14; sai bố cục -> UI-06..UI-12;
--- bấm không chạy -> UI-13 rồi logic MS-* trong event 1.lua.
+-- bấm không chạy -> UI-13 rồi feature cùng flag trong event 1.lua.
 -- ============================================================================
 -- [UI-00] KHỞI CHẠY / NHẬN CẤU HÌNH NGOÀI
 local state = ...
@@ -24,59 +24,31 @@ if type(launchConfig)~="table" then launchConfig = {} end
 local playMode=tostring(launchConfig.mode or DEFAULT_MODE):lower()
 assert(playMode=="normal" or playMode=="kaitun","mode must be normal or kaitun")
 launchConfig.mode=playMode
--- [UI-CONFIG-GROUPS] Tên ngắn dùng cho launcher và DuyDuyUI:Set("nhóm.flag",value).
--- Giữ ID nội bộ ổn định để launcher cũ vẫn hoạt động.
-local CONTROL_GROUPS = {
-    farm={fast="EventStoreFastFarm"},
-    register={upgrade="EventStoreAutoRegister"},
-    house={upgrade="EventStoreAutoLevel"},
-    decor={place="EventStoreAutoDecor",buy="EventStoreAutoMerchant"},
-    box={combine="EventStoreAutoCombine",autoLock="EventStoreAutoLockBoxes",locked="EventStoreLockedBoxes"},
-    booth={sell="EventStoreAutoStock",vipOnly="EventStoreVipOnly"},
-    chest={rainbow="EventStoreAutoRainbowChest"},
-    gumball={auto="EventStoreAutoGumball"},
-    gift={open="EventStoreAutoGift"},
-    boost={use="EventStoreAutoBoost"},
-    optimize={event="EventStoreOptimize"},
+-- [UI-RETIRED] Chỉ nhận diện tên cũ để launcher không lỗi; không đăng ký hay chạy chúng.
+local retiredControls = {
+    AutoFarm=true,
+    AutoRank=true,
+    AutoRebirth=true,
+    RankMastery99=true,
+    CloseUI=true,
+    EventStoreRainbowUseChestBreaker=true,
+    EventStoreFastFarm=true,
+    EventStoreAutoRegister=true,
+    EventStoreAutoLevel=true,
+    EventStoreAutoDecor=true,
+    EventStoreAutoStock=true,
+    EventStoreAutoGift=true,
+    EventStoreAutoMerchant=true,
+    EventStoreAutoCombine=true,
+    EventStoreAutoBoost=true,
+    EventStoreOptimize=true,
+    EventStoreAutoRainbowChest=true,
+    EventStoreAutoGumball=true,
+    EventStoreAutoLockBoxes=true,
+    EventStoreVipOnly=true,
+    EventStoreLockedBoxes=true,
 }
-local groupedControls={}
-assert(launchConfig.eventStore==nil or type(launchConfig.eventStore)=="table","eventStore must be a table")
-local eventSettings=table.clone(launchConfig.eventStore or {})
-local extraFields={box={keep=true},boost={box=true,customer=true}}
-for group,fields in pairs(CONTROL_GROUPS) do
-    local values=launchConfig[group]
-    if values~=nil then
-        assert(type(values)=="table",group.." must be a table")
-        for key,value in pairs(values) do
-            local id=fields[key]
-            assert(id or (extraFields[group] and extraFields[group][key]),"Unknown config: "..group.."."..tostring(key))
-            if id then
-                if key=="locked" then assert(type(value)=="table","box.locked must be a list of box IDs")
-                else assert(type(value)=="boolean",group.."."..key.." requires true/false") end
-                groupedControls[id]=value
-            end
-        end
-    end
-end
-if launchConfig.box and launchConfig.box.keep~=nil then eventSettings.keepBoxes=launchConfig.box.keep end
-if launchConfig.boost then
-    local selected=table.clone(eventSettings.boosts or {})
-    for key,family in pairs({box="BoxDrops",customer="CustomerRarity"}) do
-        local value=launchConfig.boost[key]
-        if value~=nil then
-            assert(type(value)=="boolean","boost."..key.." requires true/false")
-            selected[family]=value
-        end
-    end
-    eventSettings.boosts=selected
-end
-if launchConfig.movement~=nil then
-    local move=launchConfig.movement
-    assert(type(move)=="table","movement must be a table")
-    for key in pairs(move) do assert(key=="mode" or key=="timeout","Unknown movement field: "..tostring(key)) end
-    if move.mode~=nil then eventSettings.movement=move.mode end
-    if move.timeout~=nil then eventSettings.walkTimeout=move.timeout end
-end
+for _,alias in ipairs({"farm.fast","register.upgrade","house.upgrade","decor.place","decor.buy","box.combine","box.autoLock","box.locked","booth.sell","booth.vipOnly","chest.rainbow","gumball.auto","gift.open","boost.use","optimize.event"}) do retiredControls[alias]=true end
 local RAW_BASE = "https://raw.githubusercontent.com/duyvip453/t-t-c-u-y/main/"
 local moduleReload = "?reload="..tostring(os.time())
 
@@ -287,7 +259,6 @@ assert(type(features)=="table" and type(features.Stop)=="function" and type(feat
     "event.lua must return features, Stop and Statistics")
 -- [UI-04] RUNTIME — thay bản cũ, API và dọn UI/worker khi đóng
 -- Bỏ qua control của bản rank đã tách riêng và các nút đã nghỉ.
-local retiredControls={AutoFarm=true,AutoRank=true,AutoRebirth=true,RankMastery99=true,CloseUI=true,EventStoreRainbowUseChestBreaker=true}
 local registry = createRegistry(nil)
 local connections, registered = {}, {}
 local statsJob
@@ -299,7 +270,6 @@ gui.ScreenInsets = Enum.ScreenInsets.None
 gui.DisplayOrder = 1500
 gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 local controller = {gui=gui,registry=registry,stopped=false}
-controller.boostReaderVersion="boost-ui-3"
 local settings
 
 
@@ -314,12 +284,12 @@ local function configureBackground(registerBackground)
      features[id]=assert(background[id],"Missing background feature: "..id)
      registerBackground(id,features[id])
     end
-    features.EventStoreSettings.configure(eventSettings)
 end
 
 local originalSet = registry.Set
 function registry:Set(id,value)
     assert(not controller.stopped,"Duy Duy UI has stopped")
+    if retiredControls[id] then return false end
     return originalSet(self,id,value)
 end
 -- Giữ API Save cũ cho launcher; chỉ trả snapshot, không lưu ra ổ đĩa.
@@ -638,7 +608,7 @@ scroll.Parent = panel
 -- [UI-10] INFORMATION — chỉ dựng nhãn; dữ liệu/tính toán nằm ở ST-INFO1/2.
 local informationLabels={}
 local informationBoxes={}
-local rowCounts={8,10}
+local rowCounts={8,1}
 for index=1,2 do
     local box = group(scroll,"Information"..index,(index-1)*352,0,336,0)
     box.AutomaticSize=Enum.AutomaticSize.Y
@@ -652,13 +622,12 @@ for index=1,2 do
     layout.SortOrder=Enum.SortOrder.LayoutOrder
     layout.Parent=rows
     for row=1,rowCounts[index] do
-        local label=text(rows,"Wait...",0,0,320,24,true)
+        local label=text(rows,index==2 and "Event: awaiting update" or "Wait...",0,0,320,24,true)
         label.Name="Row"..row
         label.LayoutOrder=row
         label.AutomaticSize=Enum.AutomaticSize.Y
         label.TextScaled=false
         label.TextSize=20
-        if index==2 and row==8 then label.TextSize=15 end
         label.TextWrapped=true
         label.RichText=true
         label.TextXAlignment=Enum.TextXAlignment.Left
@@ -704,6 +673,13 @@ grid.CellPadding = UDim2.fromOffset(16,6)
 grid.FillDirectionMaxCells = 2
 grid.SortOrder = Enum.SortOrder.LayoutOrder
 grid.Parent = list
+local eventHint=text(functions,"Waiting for the new event",20,40,648,28,true)
+eventHint.TextSize=17
+eventHint.TextXAlignment=Enum.TextXAlignment.Center
+eventHint.TextColor3=Color3.fromRGB(135,137,144)
+local function refreshEventHint() eventHint.Visible=grid.AbsoluteContentSize.Y<=0 end
+connections[#connections+1]=grid:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(refreshEventHint)
+refreshEventHint()
 local function repositionFunctions()
     local logicalHeight=inventory.AbsoluteSize.Y/math.max(0.1,scale.Scale)
     local y=inventory.Position.Y.Offset+logicalHeight+16
@@ -749,56 +725,22 @@ end
 local function setText(label,value)
     if label.Text~=value then label.Text=value end
 end
--- [UI-STATS-INFO1] — trái: thông tin chung; phải: event.
+-- [UI-STATS-INFO1] — dữ liệu chung; vùng bên phải chờ sự kiện mới.
 local function renderInfo1(data)
-    local left,right=informationLabels[1],informationLabels[2]
+    local left=informationLabels[1]
     setText(left[1],"Diamonds: "..formatNumber(data.diamonds)..growthText(data.diamondRate))
     setText(left[2],"Pet slots: "..formatNumber(data.equipped).." / "..formatNumber(data.petSlots))
     setText(left[3],"Egg slots: "..formatNumber(data.eggSlots))
     local seconds=math.floor(data.elapsed or 0)
     setText(left[4],("Uptime: %02d:%02d:%02d"):format(math.floor(seconds/3600),math.floor(seconds/60)%60,seconds%60))
-    setText(right[1],"Event coins: "..formatNumber(data.coins)..growthText(data.coinRate))
-    setText(right[2],"Level: "..tostring(data.level or "X"))
-    setText(right[8],"Upd: "..tostring(data.upgradeText or "X"))
 end
--- [UI-STATS-INFO2] — pet/rate trái; booth/decor/points/rank phải.
-local function boostTimerText(tiers)
-    -- Chấp nhận cả snapshot cũ có đủ hai bậc và snapshot mới đọc bậc cao trước.
-    for tier=2,1,-1 do
-        local seconds=tiers and tiers[tier]
-        if type(seconds)~="number" or seconds~=seconds or seconds<0 or seconds==math.huge then
-            return "Wait..."
-        end
-        if seconds>0 then
-            local n=math.ceil(seconds)
-            return tostring(tier)..": "..string.format("%02d:%02d:%02d",math.floor(n/3600),math.floor(n/60)%60,n%60)
-        end
-    end
-    return "Off"
-end
-local function renderBoostInfo(data)
-    local right=informationLabels[2]
-    local timers=data.boostTimers or {}
-    setText(right[9],"Customer boost: "..boostTimerText(timers.CustomerRarity))
-    setText(right[10],"Box boost: "..boostTimerText(timers.BoxDrops))
-    controller.boostDiagnostics=data.diagnostics
-end
+-- [UI-STATS-INFO2] — tổng pet hiếm và tốc độ mở trứng.
 local function renderInfo2(data)
-    local left,right=informationLabels[1],informationLabels[2]
+    local left=informationLabels[1]
     for index,kind in ipairs({"Huge","Titanic","Gargantuan"}) do
         setText(left[index+4],kind..": "..string.format("%.0f",data.counts[kind] or 0)..growthText(data.rates[kind]))
     end
     setText(left[8],"Eggs/h: "..(data.eggRate~=nil and formatNumber(data.eggRate) or "Wait..."))
-    local count=data.boothCount~=nil and tostring(data.boothCount) or "—"
-    local capacity=data.boothCapacity~=nil and tostring(data.boothCapacity) or "?"
-    setText(right[3],"Booth boxes: "..count.." / "..capacity)
-    setText(right[4],"Decor: "..(data.decorPercent~=nil and formatNumber(data.decorPercent).."%" or "—"))
-    setText(right[5],"Points: "..(data.points~=nil and formatNumber(data.points) or "—")..growthText(data.pointRate))
-    setText(right[6],"Clan points: "..(data.clanPoints~=nil and formatNumber(data.clanPoints) or "—")..growthText(data.clanRate))
-    local rank=data.rank and (data.rank>0 and "#"..tostring(data.rank) or "Unranked") or "Wait..."
-    setText(right[7],"Rank: "..rank..growthText(data.rankRate and -data.rankRate))
-    -- Tương thích event.lua cũ; bản mới cập nhật timer bằng lượt đọc riêng.
-    if not features.Statistics.ReadBoostInfo then renderBoostInfo(data) end
 end
 -- [UI-STATS-PETS] — thẻ theo key, chỉ sửa/chèn/xóa phần đã đổi.
 local cards={}
@@ -894,24 +836,17 @@ local function refreshStatistics()
     updateStatistic("Info1",statistics.ReadInfo1,renderInfo1)
     updateStatistic("Inventory",statistics.ReadInventory,renderInventory)
     updateStatistic("Info2",statistics.ReadInfo2,renderInfo2)
-    if type(statistics.ReadBoostInfo)=="function" then
-        updateStatistic("Boosts",statistics.ReadBoostInfo,renderBoostInfo)
-    end
 end
 local function startStatistics()
     if statsJob then return end
     local statistics=features.Statistics
     statsJob=task.defer(function()
         local now=os.clock()
-        local nextInfo,nextInventory,nextBoost=now+2,now+5,now+1
+        local nextInfo,nextInventory=now+2,now+5
         while not controller.stopped do
             local visible=panel.Visible
             local now=os.clock()
             if gui.Enabled then
-                if visible and now>=nextBoost and type(statistics.ReadBoostInfo)=="function" then
-                    nextBoost=now+1
-                    updateStatistic("Boosts",statistics.ReadBoostInfo,renderBoostInfo)
-                end
                 if now>=nextInfo then
                     nextInfo=now+(visible and 2 or 10)
                     updateStatistic("Info1",statistics.ReadInfo1,renderInfo1)
@@ -944,7 +879,7 @@ local function createToggle(id,caption)
     local control = {value=false}
     function control:Set(value,_silent)
         assert(type(value)=="boolean","Toggle value must be true/false")
-        if playMode=="normal" and id=="EventStoreOptimize" then value=false end
+        if playMode=="normal" and id:find("Optimize",1,true) then value=false end
         self.value = value
         controlLabel.Text = value and "ON" or "Off"
         gradientFrom(value and greenTemplate or redTemplate,controlButton)
@@ -956,55 +891,6 @@ local function createToggle(id,caption)
     connections[#connections+1] = controlButton.Activated:Connect(function()
         registry:Set(id,not control.value)
     end)
-end
-local function createBoxLockDropdown()
-    local id="EventStoreLockedBoxes"
-    local feature=assert(features[id],"Missing feature: "..id)
-    local options=feature.getOptions()
-    local slot=group(list,id,0,0,338,66)
-    slot.LayoutOrder=#list:GetChildren()
-    local title=text(slot,"Boxes to lock",4,19,178,28,true)
-    title.TextXAlignment=Enum.TextXAlignment.Left
-    local selector,label=button(slot,greenTemplate,"ChooseBoxes","Select",190,4,140,58)
-    selector.AnchorPoint=Vector2.new(1,0);selector.Position=UDim2.new(1,-6,0,4)
-    local menu=frame(panel,"BoxLockOptions",0,0,390,320,true,2)
-    menu.AnchorPoint=Vector2.new(0.5,0.5);menu.Position=UDim2.fromScale(0.5,0.5)
-    menu.Visible=false;menu.ZIndex=50
-    local scroll=Instance.new("ScrollingFrame")
-    scroll.BackgroundTransparency=1;scroll.BorderSizePixel=0
-    scroll.Position=UDim2.fromOffset(8,8);scroll.Size=UDim2.fromOffset(374,260)
-    scroll.CanvasSize=UDim2.fromOffset(0,#options*44);scroll.ScrollBarThickness=6
-    scroll.ZIndex=51;scroll.Parent=menu
-    local control={value={},options=options,multiSelect=true}
-    local labels={}
-    function control:Set(values)
-        assert(type(values)=="table","Choose boxes as a list")
-        local selected={}
-        for _,value in ipairs(values)do
-            assert(table.find(options,value),"Unknown lockable box: "..tostring(value))
-            if not table.find(selected,value)then selected[#selected+1]=value end
-        end
-        self.value=selected;label.Text=tostring(#selected).." selected"
-        for value,itemLabel in pairs(labels)do
-            itemLabel.Text=(table.find(selected,value)and "✓ "or "○ ")..value:gsub("MysteryStore ","")
-        end
-    end
-    for index,value in ipairs(options)do
-        local option,itemLabel=button(scroll,greenTemplate,"Box"..index,value,4,(index-1)*44,354,40)
-        labels[value]=itemLabel
-        connections[#connections+1]=option.Activated:Connect(function()
-            local selected=table.clone(control.value);local at=table.find(selected,value)
-            if at then table.remove(selected,at)else selected[#selected+1]=value end
-            registry:Set(id,selected)
-        end)
-    end
-    local close=button(menu,redTemplate,"CloseBoxOptions","Done",145,274,100,36)
-    for _,child in ipairs(menu:GetDescendants())do if child:IsA("GuiObject")then child.ZIndex=52 end end
-    connections[#connections+1]=close.Activated:Connect(function()menu.Visible=false end)
-    connections[#connections+1]=selector.Activated:Connect(function()menu.Visible=not menu.Visible end)
-    registry:Register(id,"dropdown",control,function(values)feature.duy(values)end,{name="Boxes to lock",tab="Functions"})
-    registered[#registered+1]=id
-    control:Set({})
 end
 -- BACKGROUND SETTINGS: API qua registry, không tạo nút.
 local function registerBackground(id,feature)
@@ -1038,7 +924,6 @@ local function finish()
                 end
             end
         end
-        for id,value in pairs(groupedControls) do merged[id]=value end
         if playMode=="normal" then
             for id,kind in pairs(known) do
                 if kind=="toggle" and (settings.Defaults[id]==nil or id:find("Optimize",1,true)) then
@@ -1072,28 +957,12 @@ end
 -- [UI-15] EDIT HERE: KHAI BÁO NÚT — logic cùng tên đặt trong event 1.lua
 -- BACKGROUND: không có nút; tải độc lập từ repo này.
 configureBackground(registerBackground)
--- EVENT STORE
-createToggle("EventStoreFastFarm","Event Fast Farm")
-createToggle("EventStoreAutoRainbowChest","Auto Rainbow Chest")
-createToggle("EventStoreAutoGumball","Auto Gumball Machine")
-createToggle("EventStoreAutoRegister","Auto Upgrade Register")
-createToggle("EventStoreAutoLevel","Auto Upgrade House")
-createToggle("EventStoreAutoDecor","Auto Place Best Decor")
-createBoxLockDropdown()
-createToggle("EventStoreAutoLockBoxes","Auto Lock Boxes")
-createToggle("EventStoreAutoStock","Auto Stock Booth")
-createToggle("EventStoreVipOnly","Keep Box 7 / 8 / 9 Stocked")
-createToggle("EventStoreAutoGift","Auto Open Event Gift")
-createToggle("EventStoreAutoBoost","Auto Use Event Boost")
-createToggle("EventStoreAutoMerchant","Auto Buy Decor")
-createToggle("EventStoreAutoCombine","Auto Combine Boxes")
-createToggle("EventStoreOptimize","Optimize Event")
-
-
--- Alias đăng ký sau control: cùng registry, không thêm nút/worker trùng.
-for group,fields in pairs(CONTROL_GROUPS) do
-    for key,id in pairs(fields) do registry:Alias(group.."."..key,id) end
-end
+-- EVENT MỚI: thêm {id="Flag", name="Caption"} và feature tương ứng trong event.lua.
+local eventControls = {
+    {id="EventAutoRoll",name="Auto Roll"},
+    {id="EventAutoUpgrade",name="Auto Upgrade"},
+}
+for _,entry in ipairs(eventControls) do createToggle(entry.id,entry.name) end
 
 -- Hoàn tất: áp launcher hiện tại và hiện giao diện.
 return finish()
