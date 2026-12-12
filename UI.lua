@@ -281,6 +281,9 @@ local function configureBackground(registerBackground)
      "setting.lua must return Configure, Stop and Defaults")
     local background=settings.Configure(launchConfig,gui)
     if features.SetPriorityReader and background.AutoPeppermintSpeed then
+        if background.AutoPeppermintSpeed.SetChestReader and features.HasActiveChest then
+            background.AutoPeppermintSpeed.SetChestReader(features.HasActiveChest)
+        end
         features.SetPriorityReader(background.AutoPeppermintSpeed.IsPriority)
     end
     for id in pairs(settings.Defaults) do
