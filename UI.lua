@@ -320,6 +320,11 @@ connections[#connections+1] = gui.Destroying:Connect(stop)
 -- ============================================================================
 -- [UI-05] NATIVE TEMPLATES — chờ giao diện game tải xong, lỗi có cleanup
 local function buildUI()
+    assert(type(features.EnterEvent)=="function","Update event.lua: missing Christmas RNG entry")
+    controller.startup="Entering Christmas RNG"
+    local entered,entryError=features.EnterEvent(function()return controller.stopped end)
+    assert(entered,entryError)
+    controller.startup="Christmas RNG ready"
 local pg = player:WaitForChild("PlayerGui")
 -- Ưu tiên mẫu game, nhưng không phụ thuộc GUI game còn tồn tại/đã tải.
 local templateStorage=Instance.new("Folder")
