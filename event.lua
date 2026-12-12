@@ -563,6 +563,13 @@ local function isEventChest(target)
         and (target.id=="Mega Rng Chest" or table.find({"ChristmasRng Elf Chest",
             "ChristmasRng Wreath Chest","ChristmasRng Bell Chest","ChristmasRng Present Chest"},target.id))
 end
+function features.HasActiveChest()
+    if stopped or not enabled.EventAutoBreakChest or not chestTargetUid or not automationApi then return false end
+    local a=automationApi
+    if not inEvent(a) or a.base.instance.Get()~=chestInstance then return false end
+    local target=a.front.Get(chestTargetUid)
+    return isEventChest(target)==true and target.model==chestTargetModel
+end
 local function chestStep()
     local a=automationDependencies()
     if not inEvent(a) then clearChestTarget();return 2 end
