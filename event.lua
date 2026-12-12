@@ -641,6 +641,22 @@ local function piecePosition(piece)
     if piece:IsA("Model") then return piece:GetPivot().Position end
     return nil
 end
+local stationPetCache={}
+local function sameScalarEntry(a,b)
+    if not a then return false end
+    for key,value in pairs(b)do
+        if type(value)=="table" or a[key]~=value then return false end
+    end
+    for key in pairs(a)do if b[key]==nil then return false end end
+    return true
+end
+local function stationInventoryPet(a,uid,entry)
+    local cached=stationPetCache[uid]
+    if cached and sameScalarEntry(cached.raw,entry)then return cached.pet end
+    local pet=a.items.From("Pet",table.clone(entry)):SetUID(uid)
+    stationPetCache[uid]={raw=table.clone(entry),pet=pet}
+    return pet
+end
 local function stationStep()
     local s=stationDependencies()
     local a=s.a
@@ -650,13 +666,23 @@ local function stationStep()
     if not instance or not data then return 2 end
     local records=data.ChristmasRng and data.ChristmasRng.Stations or {}
     local best
+    local powers={}
+    local function powerOf(pet)
+        -- Native Compute uses StackKey + live damage multiplier (verified v27564).
+        -- Cache only within this pass so changing FFlags never leaves stale power.
+        local key=pet:StackKey()
+        if powers[key]==nil then powers[key]=s.damage.Compute(pet,0)end
+        return powers[key]
+    end
     for uid,entry in pairs(data.Inventory.Pet or {}) do
-        local pet=a.items.From("Pet",table.clone(entry)):SetUID(uid)
+        local pet=stationInventoryPet(a,uid,entry)
         if not pet:Directory().ugc and pet:GetExclusiveLevel()<=0 then
-            local power=s.damage.Compute(pet,0)
+            local power=powerOf(pet)
             if type(power)=="number" and (not best or power>best.power) then best={uid=uid,power=power} end
         end
     end
+    local inventory=data.Inventory.Pet or {}
+    for uid in pairs(stationPetCache)do if not inventory[uid]then stationPetCache[uid]=nil end end
     if not best then return 3 end
     for zone=2,5 do
         if opened(a,zone) then
@@ -668,7 +694,7 @@ local function stationStep()
                 for uid,entry in pairs(record and record.Entries or {}) do
                     if entry.State=="held" and type(entry.Pet)=="table" then
                         local pet=a.items.From("Pet",table.clone(entry.Pet))
-                        local power=s.damage.Compute(pet,0)
+                        local power=powerOf(pet)
                         if type(power)=="number" and (not weakest or power<weakest.power) then
                             weakest={uid=uid,power=power}
                         end
@@ -791,6 +817,7 @@ for flag,step in pairs({EventAutoOpenZone=openZoneStep,EventAutoCraftPotion=craf
     EventAutoBuyDice=buyDiceStep,EventAutoBreakChest=chestStep,EventAutoStation=stationStep,
     EventAutoCollectStationLoot=collectStationStep,EventAutoElfToday=elfStep}) do
     features[flag]={default=false,duy=function(on)
+        if flag=="EventAutoStation" and not on then table.clear(stationPetCache)end
         if flag=="EventAutoBreakChest" and not on then clearChestTarget() end
         if flag=="EventAutoCollectStationLoot" and on and not enabled[flag] then
             nextStationLoot=clock()+300
@@ -816,6 +843,7 @@ function features.Stop()
     if rollConnection then rollConnection:Disconnect();rollConnection=nil end
     eventApi=nil
     petCache=nil
+    table.clear(stationPetCache)
     statsApi=nil
     table.clear(base)
 end
