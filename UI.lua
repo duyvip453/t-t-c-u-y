@@ -280,6 +280,9 @@ local function configureBackground(registerBackground)
      and type(settings.Stop)=="function" and type(settings.Defaults)=="table",
      "setting.lua must return Configure, Stop and Defaults")
     local background=settings.Configure(launchConfig,gui)
+    if features.SetPriorityReader and background.AutoPeppermintSpeed then
+        features.SetPriorityReader(background.AutoPeppermintSpeed.IsPriority)
+    end
     for id in pairs(settings.Defaults) do
      features[id]=assert(background[id],"Missing background feature: "..id)
      registerBackground(id,features[id])
