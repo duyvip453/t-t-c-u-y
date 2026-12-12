@@ -169,6 +169,14 @@ end
 local jobs,enabled={},{}
 local eventApi,rollConnection
 local nextRoll=0
+local priorityReader
+function features.SetPriorityReader(reader)
+    assert(type(reader)=="function","Priority reader must be a function")
+    priorityReader=reader
+end
+local function peppermintPriority()
+    return priorityReader and priorityReader()==true
+end
 local function eventDependencies()
     if eventApi then return eventApi end
     if input.eventApi then eventApi=input.eventApi;return eventApi end
@@ -225,6 +233,7 @@ local function rollStep(api)
 end
 -- [RNG-UPGRADE] Chỉ nút có prerequisite, chưa sở hữu và đủ tiền; rẻ trước, mỗi lần một nút.
 local function upgradeStep(api)
+    if peppermintPriority() then return 1 end
     if api.instance.GetInstanceID()~="ChristmasRng" or not api.upgrades.IsLoaded() then return 2 end
     local best,price
     for id,node in pairs(api.tree.All()) do
@@ -432,7 +441,7 @@ local function craftPotionStep()
         return 3
     end
     local queue=a.network.Invoke("HalloweenCraftingMachine_GetQueue")
-    if not enabled.EventAutoCraftPotion or not inEvent(a) then return 2 end
+    if not enabled.EventAutoCraftPotion or not inEvent(a) or peppermintPriority() then return 2 end
     if type(queue)~="table" then return 3 end
     for _,entry in ipairs(queue) do
         if entry.MachineId==definition._id then
@@ -478,6 +487,7 @@ local function craftPotionStep()
 end
 local movementOwner,movementUntil
 local function approach(a,position,owner,radius)
+    if peppermintPriority() then return false end
     if movementOwner and movementOwner~=owner and clock()<movementUntil then return false end
     movementOwner,movementUntil=owner,clock()+5
     local character=a.base.player.Character
@@ -714,6 +724,7 @@ for flag,step in pairs({EventAutoOpenZone=openZoneStep,EventAutoCraftPotion=craf
             lootZone=2
         end
         setEventToggle(flag,on,function()
+            if flag~="EventAutoUsePotion" and flag~="EventAutoUseDice" and peppermintPriority() then return 0.5 end
             if mutating then return 0.2 end
             mutating=true
             local ok,result=pcall(step)
