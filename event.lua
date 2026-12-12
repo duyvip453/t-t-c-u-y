@@ -262,8 +262,22 @@ function features.ConfigureAutomation(value)
                 key.." must be a contiguous array")
         end
         for _,rule in ipairs(value[key] or {}) do
+            if type(rule)=="string" then rule={id=rule} end
             assert(type(rule)=="table" and type(rule.id)=="string","Each rule needs an id")
             local copy=table.clone(rule)
+            if key=="craftPotions" or key=="usePotions" then
+                local name,roman=copy.id:match("^(.-)%s+(I+)$")
+                if name then
+                    copy.id=name
+                    copy.tier=({I=1,II=2,III=3})[roman]
+                end
+                copy.id=({["Roll Potion"]="RollFaster",["Coins Potion"]="MoreCoins",
+                    ["Rarity Potion"]="GoldRainbow",["Shiny Potion"]="Shiny"})[copy.id] or copy.id
+                if key=="craftPotions" then copy.amount=1 end
+            else
+                copy.id=({["Lucky Dice"]="Lucky Dice V3",["Lucky Dice II"]="Lucky Dice II V3",
+                    ["Mega Dice"]="Mega Lucky Dice V3",["Mega Dice II"]="Mega Lucky Dice II V3"})[copy.id] or copy.id
+            end
             assert(copy.enabled==nil or type(copy.enabled)=="boolean","enabled must be true/false")
             for _,field in ipairs({"tier","amount","keep"}) do
                 local n=copy[field]
@@ -419,7 +433,7 @@ local function craftPotionStep()
                         if entry.MachineId==definition._id and entry.RecipeIndex==index then queued=true end
                     end
                     if not queued then
-                        local n=math.min(rule.amount or 1,definition.Batch(nil))
+                        local n=1
                         for _,ingredient in ipairs(recipe.Ingredients) do
                             local cost=ingredient.Amount or 1
                             if ingredient.AmountFFlag then
