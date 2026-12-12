@@ -893,6 +893,45 @@ local function createToggle(id,caption)
     end)
 end
 -- BACKGROUND SETTINGS: API qua registry, không tạo nút.
+local automationRules={craftPotions={},usePotions={},useDice={},diceTable={}}
+local function createRulesInput(id,caption,key)
+    local slot=group(list,id,0,0,338,100)
+    slot.LayoutOrder=#list:GetChildren()
+    text(slot,caption,4,2,330,28,true)
+    local box=Instance.new("TextBox")
+    box.Name="Rules"
+    box.Position=UDim2.fromOffset(4,34)
+    box.Size=UDim2.new(1,-8,0,58)
+    box.BackgroundColor3=Color3.fromRGB(245,245,245)
+    box.TextColor3=Color3.fromRGB(35,35,35)
+    box.TextSize=14
+    box.TextWrapped=true
+    box.MultiLine=true
+    box.ClearTextOnFocus=false
+    box.Text="[]"
+    box.PlaceholderText='[{"id":"RollFaster","tier":1}]'
+    box.Parent=slot
+    local control={value="[]"}
+    function control:Set(value)
+        assert(type(value)=="string","Rules must be JSON text")
+        self.value=value
+        box.Text=value
+    end
+    registry:Register(id,"input",control,function(value)
+        local decoded=game:GetService("HttpService"):JSONDecode(value)
+        assert(type(decoded)=="table","Rules must be a JSON array")
+        local candidate=table.clone(automationRules)
+        candidate[key]=decoded
+        features.ConfigureAutomation(candidate)
+        automationRules=candidate
+    end,{name=caption,tab="Functions"})
+    registered[#registered+1]=id
+    connections[#connections+1]=box.FocusLost:Connect(function()
+        local previous=control.value
+        local ok,problem=pcall(function()registry:Set(id,box.Text)end)
+        if not ok then control:Set(previous);warn("[Christmas RNG rules] "..tostring(problem)) end
+    end)
+end
 local function registerBackground(id,feature)
  local control={value=false}
  function control:Set(value) assert(type(value)=="boolean");self.value=value end
@@ -957,10 +996,21 @@ end
 -- [UI-15] EDIT HERE: KHAI BÁO NÚT — logic cùng tên đặt trong event 1.lua
 -- BACKGROUND: không có nút; tải độc lập từ repo này.
 configureBackground(registerBackground)
+createRulesInput("EventCraftPotionRules","Craft potion rules (JSON)","craftPotions")
+createRulesInput("EventUsePotionRules","Use potion rules (JSON)","usePotions")
+createRulesInput("EventUseDiceRules","Use dice rules (JSON)","useDice")
+createRulesInput("EventDiceTableRules","Dice table rules (JSON)","diceTable")
 -- EVENT MỚI: thêm {id="Flag", name="Caption"} và feature tương ứng trong event.lua.
 local eventControls = {
     {id="EventAutoRoll",name="Auto Roll"},
     {id="EventAutoUpgrade",name="Auto Upgrade"},
+    {id="EventAutoOpenZone",name="Auto Open Zone"},
+    {id="EventAutoCraftPotion",name="Auto Craft Potion"},
+    {id="EventAutoUsePotion",name="Auto Use Potion"},
+    {id="EventAutoBreakChest",name="Auto Break Chest"},
+    {id="EventAutoBuyDice",name="Auto Buy Dice"},
+    {id="EventAutoUseDice",name="Auto Use Dice"},
+    {id="EventAutoDiceTable",name="Auto Dice Table"},
 }
 for _,entry in ipairs(eventControls) do createToggle(entry.id,entry.name) end
 
