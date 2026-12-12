@@ -1842,7 +1842,12 @@ end
 moduleFactories.peppermint=function()
  local enabled,worker=false,nil
  local deps
+ local chestReader
  local feature={default=true}
+ function feature.SetChestReader(reader)
+  assert(type(reader)=="function","Chest reader must be a function")
+  chestReader=reader
+ end
  local function dependencies()
   if deps then return deps end
   local lib:any=game:GetService("ReplicatedStorage"):WaitForChild("Library",10)
@@ -1854,6 +1859,7 @@ moduleFactories.peppermint=function()
  end
  function feature.IsPriority()
   if not enabled then return false end
+  if chestReader and chestReader() then return false end
   local a=dependencies()
   return a.instance.GetInstanceID()=="ChristmasRng" and a.unlocked.IsUnlocked(2)==true
    and a.weather.Active(2)~=nil and a.weather.Strength(a.player,"RollFaster")>=2
