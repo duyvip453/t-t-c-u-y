@@ -383,7 +383,9 @@ local function automationDependencies()
         consumables=use(lib.Client.ConsumableCmds),effects=use(lib.Client.EffectCmds),
         dice=use(lib.Client.LuckyDiceCmds),diceTypes=use(lib.Types.LuckyDice),
         front=use(lib.Client.BreakableFrontend),merchantUtil=use(lib.Util.MerchantUtil),
-        http=game:GetService("HttpService"),flags=use(lib.Client.FFlags)}
+        http=game:GetService("HttpService"),flags=use(lib.Client.FFlags),
+        chestTypes=use(lib.Types.ChristmasRng),chestWorld=use(lib.Types.ChristmasRng.World),
+        breakableTypes=use(lib.Types.Breakables)}
     return automationApi
 end
 local function inEvent(a) return not stopped and a.base.instance.GetInstanceID()=="ChristmasRng" end
@@ -575,17 +577,38 @@ local chestTargetUid,chestTargetModel,chestInstance
 local function clearChestTarget()
     chestTargetUid,chestTargetModel,chestInstance=nil,nil,nil
 end
-local function isEventChest(target)
-    return target and target.model and target.model.Parent~=nil
-        and (target.id=="Mega Rng Chest" or table.find({"ChristmasRng Elf Chest",
-            "ChristmasRng Wreath Chest","ChristmasRng Bell Chest","ChristmasRng Present Chest"},target.id))
+-- Names/UIDs are not identities: use the current definition, then class + event ownership.
+local function isEventChest(target,a)
+    local model=target and target.model
+    if not model or not model:IsDescendantOf(workspace) then return false end
+    if type(target.health)=="number" and target.health<=0 then return false end
+    local types=a.chestTypes
+    if types and (types.IsLuckChest(target.id) or target.id==types.MEGA_CHEST) then return true end
+    local class=target.class or model:GetAttribute("BreakableClass")
+    if class~="Chest" then return false end
+    local parentType=model:GetAttribute("ParentType") or target.parentType
+    local parentID=model:GetAttribute("ParentID") or target.parentID
+    if parentType~=nil or parentID~=nil then
+        return parentType==a.breakableTypes.ParentType.Instance and parentID=="ChristmasRng"
+    end
+    -- Some event records omit parent attributes. Require the live event's zone bounds.
+    local current=a.base.instance.Get()
+    if not current or not current.model or not a.chestWorld or not types then return false end
+    local position=target.position or model:GetPivot().Position
+    for zone=1,#types.ZONES do
+        if a.chestWorld.Inside(current.model,zone,position) then return true end
+    end
+    return false
 end
 function features.HasActiveChest()
     if stopped or not enabled.EventAutoBreakChest or not chestTargetUid or not automationApi then return false end
     local a=automationApi
     if not inEvent(a) or a.base.instance.Get()~=chestInstance then return false end
+    if chestTargetModel and chestTargetModel.Parent then
+        chestTargetUid=chestTargetModel:GetAttribute("BreakableUID") or chestTargetUid
+    end
     local target=a.front.Get(chestTargetUid)
-    return isEventChest(target)==true and target.model==chestTargetModel
+    return isEventChest(target,a)==true and target.model==chestTargetModel
 end
 local function chestStep()
     local a=automationDependencies()
@@ -597,8 +620,12 @@ local function chestStep()
     if not folder then return 2 end
     local tapChest=getfenv(a.front.Get).forceClickBreakable
     assert(type(tapChest)=="function","Native chest tap unavailable")
+    -- A surviving model may receive a replacement UID. Read its current attribute first.
+    if chestTargetModel and chestTargetModel.Parent then
+        chestTargetUid=chestTargetModel:GetAttribute("BreakableUID") or chestTargetUid
+    end
     local target=chestTargetUid and a.front.Get(chestTargetUid)
-    if chestTargetUid and (not isEventChest(target) or target.model~=chestTargetModel) then
+    if chestTargetUid and (not isEventChest(target,a) or target.model~=chestTargetModel) then
         clearChestTarget()
         target=nil
     end
@@ -606,7 +633,7 @@ local function chestStep()
     for _,model in ipairs(folder:GetChildren()) do
         local uid=model:GetAttribute("BreakableUID")
         local candidate=uid and a.front.Get(uid)
-        if isEventChest(candidate) then
+        if isEventChest(candidate,a) then
             chestTargetUid,chestTargetModel,chestInstance=uid,candidate.model,currentInstance
             target=candidate
             break
