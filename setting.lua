@@ -1409,6 +1409,16 @@ local function canParkGeometry(instance)
     if not(instance:IsA("BasePart") or instance:IsA("Folder") or instance:IsA("Model"))then return false end
     local parent=instance.Parent
     if not parent then return false end
+    -- Protect live breakable identity and descendants before every scenery classifier.
+    -- Model names can change; BreakableUID is refreshed by the game on each spawn.
+    local live=instance
+    while live and live~=workspace do
+        if live:GetAttribute("BreakableUID")~=nil then return false end
+        local owner=live.Parent
+        if owner and owner.Name=="__THINGS" and owner.Parent==workspace
+            and objectFolders[live.Name] then return false end
+        live=owner
+    end
     if parkScopes[instance]then return false end
     -- A large decorative root stays in place. Only its small static pieces move.
     local ancestor=parent
