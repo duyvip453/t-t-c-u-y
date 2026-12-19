@@ -271,6 +271,7 @@ gui.DisplayOrder = 1500
 gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 local controller = {gui=gui,registry=registry,stopped=false}
 controller.zoneDirector=features.ZoneDirector
+controller.features=features
 local settings
 
 
@@ -982,7 +983,7 @@ local function finish()
         end
         if playMode=="normal" then
             for id,kind in pairs(known) do
-                if kind=="toggle" and (settings.Defaults[id]==nil or id:find("Optimize",1,true)) then
+                if kind=="toggle" and id:find("Optimize",1,true) then
                     merged[id]=false
                 end
             end
@@ -992,7 +993,7 @@ local function finish()
         for _,action in ipairs(launchConfig.actions or {}) do
             local id=type(action)=="table" and registry:Resolve(action.set)
             if playMode=="normal" and id and known[id]=="toggle"
-                and (settings.Defaults[id]==nil or id:find("Optimize",1,true)) then continue end
+                and id:find("Optimize",1,true) then continue end
             if type(action)~="table" or not retiredControls[action.set or action.press] then
                 actions[#actions+1]=action
             end
@@ -1036,6 +1037,11 @@ local eventControls = {
 for _,entry in ipairs(eventControls) do createToggle(entry.id,entry.name) end
 for _,entry in ipairs(eventControls) do
     registry:Alias(entry.id:gsub("^Event",""),entry.id)
+end
+if features.SetRollControl then
+    features.SetRollControl(function(on)
+        if not controller.stopped then registry:Set("EventAutoRoll",on)end
+    end)
 end
 
 -- Hoàn tất: áp launcher hiện tại và hiện giao diện.
