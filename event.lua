@@ -174,6 +174,8 @@ local ownRollEvent=false
 local rollStartedAt
 local pendingRoll
 local releaseRollOwner
+local releaseManualRollGuard
+local ownGuardThread
 local rollRuntime={attempts=0,accepted=0,rejected=0,completed=0}
 local rollFailureStreak=0
 local priorityReader
@@ -246,6 +248,23 @@ local function prepareFastRoll(api)
         local native=api.nativeRollUI
         local hidden=api.roll.IsRollingHidden()
         local auto=hidden
+        local armed=api.network and api.save and type(api.roll.GetPower)=="function"
+            and api.roll.GetPower(api.eggs.ChristmasRng,"AutoRoll")>0
+        if armed and not api.autoCommands then
+            local function command(fn)
+                assert(type(fn)=="function" and debug and type(debug.getconstants)=="function","Native Auto Roll protocol unavailable")
+                local constants=debug.getconstants(fn)
+                local name
+                for i,value in ipairs(constants)do
+                    if value=="Fire" and type(constants[i+1])=="string"then
+                        assert(not name,"Native Auto Roll protocol is ambiguous")
+                        name=constants[i+1]
+                    end
+                end
+                return assert(name,"Native Auto Roll command not found")
+            end
+            api.autoCommands={arm=command(native and native.enableAuto),disarm=command(native and native.disableAuto)}
+        end
         if native and type(native.enableAuto)=="function" and debug and debug.getupvalues then
             for _,value in ipairs(debug.getupvalues(native.enableAuto))do
                 if value==api.eggs.ChristmasRng then auto=true;break end
@@ -255,17 +274,22 @@ local function prepareFastRoll(api)
             assert(native and type(native.disableAuto)=="function","Stop native Auto Roll before enabling script Auto Roll")
             native.disableAuto()
         end
+        if type(api.roll.GuardPress)=="function"then
+            releaseManualRollGuard=api.roll.GuardPress(function()
+                return enabled.EventAutoRoll==true and not stopped and coroutine.running()~=ownGuardThread
+            end)
+        end
         -- Same one-time Auto Roll protocol as native enableAuto, without its
         -- second loop. The server-owned RngAutoRolling flag grants AutoRollSpeed.
-        local armed=api.network and api.save and type(api.roll.GetPower)=="function"
-            and api.roll.GetPower(api.eggs.ChristmasRng,"AutoRoll")>0
-        if armed then api.network.Fire("BZ_Arm")end
+        if armed then api.network.Fire(api.autoCommands.arm)end
         rollRuntime.autoMode=armed==true
+        rollRuntime.modeRequestedAt=clock()
         releaseRollOwner=function()
             releaseRollOwner=nil
+            if releaseManualRollGuard then releaseManualRollGuard();releaseManualRollGuard=nil end
             local owner=getgenv().DuyDuyEventAutoRollOwner
             local mayRestore=not owner or owner==features
-            if armed and mayRestore then api.network.Fire("VH_Disarm")end
+            if armed and mayRestore then api.network.Fire(api.autoCommands.disarm)end
             rollRuntime.autoMode=false
             if auto and mayRestore and input.resumeNativeRoll==true then
                 native.enableAuto(api.eggs.ChristmasRng)
@@ -273,7 +297,10 @@ local function prepareFastRoll(api)
             end
         end
     end
-    if rollRuntime.autoMode and not api.save.Get().RngAutoRolling then return false end
+    if rollRuntime.autoMode and not api.save.Get().RngAutoRolling then
+        assert(clock()-rollRuntime.modeRequestedAt<10,"Auto Roll mode was not confirmed; native protocol may have changed")
+        return false
+    end
     return true
 end
 local function finishPendingRoll(api)
@@ -294,6 +321,13 @@ local function finishPendingRoll(api)
     pendingRoll=nil
     rollRuntime.completed+=1
 end
+local function scriptPressGuarded(roll)
+    ownGuardThread=coroutine.running()
+    local ok,guarded=pcall(roll.PressGuarded)
+    ownGuardThread=nil
+    if not ok then error(guarded,0)end
+    return guarded
+end
 local function rollStep(api)
     finishPendingRoll(api)
     if api.instance.GetInstanceID()~="ChristmasRng" then
@@ -309,7 +343,7 @@ local function rollStep(api)
     if rollStartedAt then nextRoll=rollStartedAt+cooldown end
     if clock()<nextRoll then return math.min(0.1,math.max(0.01,nextRoll-clock()))end
     if roll.IsRollingHidden() or roll.IsStoppingHiddenRoll()or roll.IsRevealing()
-        or roll.UpgradesOpen()or roll.PressGuarded()then return 0.05 end
+        or roll.UpgradesOpen()or scriptPressGuarded(roll)then return 0.05 end
     rollStartedAt=clock()
     nextRoll=rollStartedAt+cooldown
     ownRollEvent=true
@@ -410,6 +444,7 @@ features.EventAutoRoll={default=false,duy=function(on)
         if previous and previous~=features and previous.EventAutoRoll then previous.EventAutoRoll.duy(false)end
         env.DuyDuyEventAutoRollOwner=features
     elseif env.DuyDuyEventAutoRollOwner==features then env.DuyDuyEventAutoRollOwner=nil end
+    if not on and releaseManualRollGuard then releaseManualRollGuard();releaseManualRollGuard=nil end
     setEventToggle("EventAutoRoll",on,rollStep)
 end}
 features.EventAutoRoll.metrics=rollRuntime
@@ -981,6 +1016,7 @@ for flag,step in pairs({EventAutoOpenZone=openZoneStep,EventAutoCraftPotion=craf
 end
 function features.Stop()
     stopped=true
+    if releaseManualRollGuard then releaseManualRollGuard();releaseManualRollGuard=nil end
     local env=getgenv()
     if env.DuyDuyEventAutoRollOwner==features then env.DuyDuyEventAutoRollOwner=nil end
     clearChestTarget()
