@@ -2249,59 +2249,38 @@ local function startAntiAfk()
 end
 -- [PEPPERMINT-PRIORITY] Weather priority stays in background settings.
 moduleFactories.peppermint=function()
- local enabled,worker=false,nil
- local deps
- local chestReader
+ local enabled=false
+ local useHoverboard=true
+ local director
  local feature={default=true}
- function feature.SetChestReader(reader)
-  assert(type(reader)=="function","Chest reader must be a function")
-  chestReader=reader
- end
- local function dependencies()
-  if deps then return deps end
-  local lib:any=game:GetService("ReplicatedStorage"):WaitForChild("Library",10)
-  local function use(m:any):any return require(m)end
-  deps={instance=use(lib.Client.InstancingCmds),zones=use(lib.Util.ChristmasRngZones),
-   unlocked=use(lib.Client.InstanceZoneCmds),weather=use(lib.Util.ChristmasRngWeather),
-   world=use(lib.Types.ChristmasRng.World),player=game:GetService("Players").LocalPlayer}
-  return deps
+ function feature.SetDirector(value)
+  assert(type(value)=="table" and type(value.SetEnabled)=="function","Zone director unavailable")
+  director=value
+  director.useHoverboard=useHoverboard
+  director.SetEnabled(enabled)
  end
  function feature.IsPriority()
-  if not enabled then return false end
-  if chestReader and chestReader() then return false end
-  local a=dependencies()
-  return a.instance.GetInstanceID()=="ChristmasRng" and a.unlocked.IsUnlocked(2)==true
-   and a.weather.Active(2)~=nil and a.weather.Strength(a.player,"RollFaster")>=2
+  return enabled and director~=nil and director.IsPriority()
  end
  function feature.duy(on)
   enabled=on==true
-  if not enabled or worker then return end
-  worker=task.defer(function()
-   while enabled do
-    local ok,problem=pcall(function()
-     if not feature.IsPriority() then return end
-     local a=dependencies()
-     local instance=a.instance.Get()
-     local character=a.player.Character
-     local root=character and character:FindFirstChild("HumanoidRootPart")
-     local landing=instance and a.world.ZoneTeleport(instance.model,2)
-     if enabled and root and not root.Anchored and landing and a.zones.ZoneAt(a.player)~=2 then
-      root.CFrame=landing.CFrame+Vector3.new(0,3,0)
-     end
-    end)
-    feature.lastError=not ok and tostring(problem) or nil
-    task.wait(0.5)
-   end
-   worker=nil
-  end)
+  if director then director.SetEnabled(enabled)end
  end
- return {AutoPeppermintSpeed=feature}
+ local board={default=true}
+ function board.duy(on)
+  useHoverboard=on==true
+  if director then
+   director.useHoverboard=useHoverboard
+   if director.SetHoverboard then director.SetHoverboard(useHoverboard)end
+  end
+ end
+ return {AutoPeppermintSpeed=feature,AutoHoverboard=board}
 end
 local api={}
 api.Defaults={FarmAutoTap=false,FarmInfinityPetSpeed=true,FarmFastFarm=false,
  FarmAutoCollectOrb=true,OptimizeDisableLootBoxes=true,OptimizeDisableObjects=true,
  OptimizeSuper=true,AutoOpenGifts=true,AutoClaimFreeGift=true,AutoEquipEnchant=true,
- WebhookEnabled=true,MailAutoClaim=true,AutoPeppermintSpeed=true}
+ WebhookEnabled=true,MailAutoClaim=true,AutoPeppermintSpeed=true,AutoHoverboard=true}
 local loaded,all={},{}
 local hidden=setmetatable({},{__mode="k"})
 local uiConnections={}
