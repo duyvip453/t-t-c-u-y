@@ -178,7 +178,18 @@ local releaseManualRollGuard
 local ownGuardThread
 local rollRuntime={attempts=0,accepted=0,rejected=0,completed=0}
 local rollFailureStreak=0
+local nativeRollOwned=false
+local approach,atMachine,nativeButton,nativeFunction,useInventoryDice,useSpeedDice
 local priorityReader
+local director={enabled=true,useHoverboard=true,zone=nil,fast=false,status="Idle",recoveries=0}
+features.ZoneDirector=director
+local navigation -- Created lazily, so loading this module never starts a worker.
+local function speedZoneActive()
+    return director.enabled and director.fast==true
+end
+local function boostZoneActive()
+    return director.enabled and director.boosting==true
+end
 function features.SetPriorityReader(reader)
     assert(type(reader)=="function","Priority reader must be a function")
     priorityReader=reader
@@ -332,8 +343,25 @@ local function rollStep(api)
     finishPendingRoll(api)
     if api.instance.GetInstanceID()~="ChristmasRng" then
         if releaseRollOwner then releaseRollOwner()end
+        if nativeRollOwned then api.nativeRollUI.disableAuto();nativeRollOwned=false end
         return 1
     end
+    local native=api.nativeRollUI
+    if not boostZoneActive() then
+        if releaseRollOwner then releaseRollOwner();nextRoll=0;rollStartedAt=nil end
+        if not nativeRollOwned then
+            assert(native and type(native.enableAuto)=="function" and type(native.enableHiddenRolls)=="function",
+                "Native Auto Roll and Hide Rolls unavailable")
+            native.enableAuto(api.eggs.ChristmasRng)
+            native.enableHiddenRolls()
+            nativeRollOwned=true
+        end
+        rollRuntime.mode="Native Auto + Hide"
+        return 0.2
+    end
+    if nativeRollOwned then native.disableAuto();nativeRollOwned=false end
+    rollRuntime.mode="Boost zone fast roll"
+    if useSpeedDice then useSpeedDice() end
     if not prepareFastRoll(api)then return 0.05 end
     local roll=api.roll
     local definition=api.eggs.ChristmasRng
@@ -390,26 +418,9 @@ local function progression(api,zones)
     return opened,upgrades
 end
 local function upgradeStep(api)
-    if peppermintPriority() then return 1 end
-    if api.instance.GetInstanceID()~="ChristmasRng" or not api.upgrades.IsLoaded() then return 2 end
-    if enabled.EventAutoOpenZone then
-        local zones,upgrades=progression(api)
-        if zones<3 and upgrades>=10 then return 1 end
-    end
-    local best,price
-    for id,node in pairs(api.tree.All()) do
-        if not node.Root and not api.upgrades.IsUnlocked(id) and api.tree.CanBuy(api.player,id)
-            and api.upgrades.CanAfford(id) then
-            local cost=api.upgrades.Price(id)
-            if type(cost)=="number" and cost>=0 and (not price or cost<price or(cost==price and id<best)) then
-                best,price=id,cost
-            end
-        end
-    end
-    if not best then return 2 end
-    -- Unlock gọi native purchase và đồng bộ Save sau khi server chấp nhận, không mở frontend.
-    local accepted=api.upgrades.Unlock(best)
-    return accepted and 0.5 or 3
+    -- User explicitly requested avoiding this machine because its UI stops rolls.
+    features.EventAutoUpgrade.status="Upgrade visits disabled"
+    return 10
 end
 local function setEventToggle(flag,on,step)
     enabled[flag]=on==true
@@ -434,6 +445,11 @@ local function setEventToggle(flag,on,step)
         if flag=="EventAutoRoll" then
             if rollConnection then rollConnection:Disconnect();rollConnection=nil end
             if releaseRollOwner then releaseRollOwner()end
+            if nativeRollOwned then
+                local owner=getgenv().DuyDuyEventAutoRollOwner
+                if not owner or owner==features then ownedApi.nativeRollUI.disableAuto()end
+                nativeRollOwned=false
+            end
         end
     end)
 end
@@ -460,6 +476,10 @@ local function diceId(name)
         ["lucky dice 1"]="Lucky Dice V3",["lucky dice v3"]="Lucky Dice V3",
         ["lucky dice ii"]="Lucky Dice II V3",["lucky dice 2"]="Lucky Dice II V3",
         ["lucky dice ii v3"]="Lucky Dice II V3",
+        ["lucky dice iii"]="Lucky Dice III V3",["lucky dice 3"]="Lucky Dice III V3",
+        ["lucky dice iii v3"]="Lucky Dice III V3",
+        ["ice dice"]="Fire Dice V3",["icey dice"]="Fire Dice V3",
+        ["fire dice"]="Fire Dice V3",["fire dice v3"]="Fire Dice V3",
         ["mega dice"]="Mega Lucky Dice V3",["mega dice i"]="Mega Lucky Dice V3",
         ["mega dice 1"]="Mega Lucky Dice V3",["mega lucky dice"]="Mega Lucky Dice V3",
         ["mega lucky dice i"]="Mega Lucky Dice V3",["mega lucky dice 1"]="Mega Lucky Dice V3",
@@ -515,7 +535,7 @@ function features.ConfigureAutomation(value)
                 assert(table.find({"RollFaster","MoreCoins","GoldRainbow","Shiny"},copy.id),"Unknown potion")
                 assert(copy.tier and copy.tier>=1 and copy.tier<=3,"Potion tier must be 1..3")
             else
-                assert(table.find({"Lucky Dice V3","Lucky Dice II V3","Mega Lucky Dice V3","Mega Lucky Dice II V3"},copy.id),"Unknown dice")
+                assert(table.find({"Lucky Dice V3","Lucky Dice II V3","Lucky Dice III V3","Fire Dice V3","Mega Lucky Dice V3","Mega Lucky Dice II V3"},copy.id),"Unknown dice")
             end
             clean[key][#clean[key]+1]=copy
         end
@@ -554,13 +574,15 @@ local function openZoneStep()
     local a=automationDependencies()
     if not inEvent(a) then return 2 end
     if not a.base.upgrades.IsLoaded() then return 2 end
-    local zones,upgrades=progression(a.base,a.zoneCmds)
-    if zones<3 and upgrades<10 then return 1 end
+    -- Upgrade visits are disabled; do not wait forever at the retired 10-node barrier.
     local zone=a.zones.NextZone(function(id)return a.zoneCmds.IsUnlocked(id)end)
     if not zone then return 3 end
     local price=a.zones.PriceForZone(zone)
     if price and a.currency.CanAfford("ChristmasRngCoins",price) then
-        a.network.Invoke("InstanceZones_RequestPurchase","ChristmasRng",zone,price)
+        local instance=a.base.instance.Get()
+        local gate=instance and a.chestWorld.Gate(instance.model,zone)
+        if not gate or not approach(a,gate.Position,"openZone",10,1)then return 0.5 end
+        nativeButton(gate,function(button)return button.Name=="BuyButton"end)
     end
     return 2
 end
@@ -591,14 +613,16 @@ local function useDiceStep()
     local a=automationDependencies()
     if not inEvent(a) then return 2 end
     for _,rule in ipairs(automation.useDice) do
-        if rule.enabled~=false then
+        if rule.enabled~=false and (rule.id~="Fire Dice V3" or speedZoneActive()) then
             local standard=a.diceTypes.ItemInfo.Standard[rule.id]
             local mega=a.diceTypes.ItemInfo.Mega[rule.id]
             local remaining=standard and a.dice.GetTimerForStandardIndex(standard.Order)
                 or mega and a.dice.GetAmountForMegaIndex(mega.Order)
-            local ready=remaining and remaining<=(standard and 1 or 0)
+            local ready=rule.id=="Fire Dice V3" and not a.dice.BuffActive(rule.id)
+                or remaining and remaining<=(standard and 1 or 0)
+            if rawget(a.directory.Buffs,rule.id)then ready=not a.dice.BuffActive(rule.id)end
             if ready and amount(a,a.items.Misc(rule.id))>(rule.keep or 0) then
-                a.network.Invoke("LuckyDice_Consume_V3",rule.id,1)
+                useInventoryDice(a,rule.id)
                 return 2
             end
         end
@@ -624,7 +648,11 @@ local function diceTableStep()
                 end
                 n=math.min(n,math.floor(math.max(0,amount(a,ingredient)-reserve)/ingredient:GetAmount()))
             end
-            if n>=1 then a.dice.Craft(rule.id,n);return 2 end
+            if n>=1 then
+                if not atMachine("ChristmasRngDiceTable","diceTable")then return 0.5 end
+                require(game:GetService("ReplicatedStorage").Library.Client.ChristmasRngCmds.DiceTable).Craft(rule.id,n)
+                return 2
+            end
         end
     end
     return 2
@@ -633,6 +661,8 @@ local function craftPotionStep()
     local a=automationDependencies()
     if not inEvent(a) then return 2 end
     local definition=a.directory.HalloweenCraftingMachines.ChristmasRngPotions
+    if #automation.craftPotions==0 then return 5 end
+    if not atMachine(definition.MachineName,"craftPotion")then return 0.5 end
     local usable,reason=a.machines.CanUse(definition.MachineName)
     if not usable then
         local feature=(features :: any).EventAutoCraftPotion
@@ -648,7 +678,10 @@ local function craftPotionStep()
             local seconds=recipe and definition.CraftSeconds(nil,recipe.Duration or 0)
             if seconds and type(entry.CreationTime)=="number"
                 and workspace:GetServerTimeNow()>=entry.CreationTime+seconds then
-                a.network.Invoke("HalloweenCraftingMachine_Claim",entry.UID)
+                local gui=require(game:GetService("ReplicatedStorage").Library.Client.MachineScreens).Get(definition.MachineName)
+                nativeButton(gui,function(button)return button:GetAttribute("RecipeButton")==true and button.Name==tostring(entry.RecipeIndex)end)
+                task.wait(0.15)
+                if not director.zone and enabled.EventAutoCraftPotion then nativeButton(gui,function(button)return button.Name=="OkOne"end)end
                 return 2
             end
         end
@@ -674,7 +707,10 @@ local function craftPotionStep()
                             n=math.min(n,math.floor(amount(a,ingredient.Item)/math.max(1,cost)))
                         end
                         if n>=1 then
-                            a.network.Invoke("HalloweenCraftingMachine_StartCraft",definition._id,index,n)
+                            local gui=require(game:GetService("ReplicatedStorage").Library.Client.MachineScreens).Get(definition.MachineName)
+                            nativeButton(gui,function(button)return button:GetAttribute("RecipeButton")==true and button.Name==tostring(index)end)
+                            task.wait(0.15)
+                            if not director.zone and enabled.EventAutoCraftPotion then nativeButton(gui,function(button)return button.Name=="OkOne"end)end
                             return 2
                         end
                     end
@@ -684,19 +720,555 @@ local function craftPotionStep()
     end
     return 2
 end
-local movementOwner,movementUntil
-local function approach(a,position,owner,radius)
-    if peppermintPriority() then return false end
-    if movementOwner and movementOwner~=owner and clock()<movementUntil then return false end
-    movementOwner,movementUntil=owner,clock()+5
-    local character=a.base.player.Character
-    local root=character and character:FindFirstChild("HumanoidRootPart")
-    if not root or root.Anchored then return false end
-    if (root.Position-position).Magnitude>(radius or 18) then
-        root.CFrame=CFrame.new(position+Vector3.new(0,3,radius and 5 or 10),position)
+-- [RNG-WALK] One owner for walking, native zone transport, and recovery.
+-- Routes are cached per live model. Random offsets never replace the safe route.
+local function createNavigation(a)
+    local lib=game:GetService("ReplicatedStorage").Library
+    local world=a.chestWorld
+    local weather=require(lib.Util.ChristmasRngWeather)
+    local pathfinding=game:GetService("PathfindingService")
+    local run=game:GetService("RunService")
+    local random=Random.new()
+    local nav={requests={},routes={},epoch=0,worker=nil,lastTask=clock(),lootVisit={}}
+    local controls,clickController,clickModule,previousControlModule
+    local hover=require(lib.Client.HoverboardCmds)
+    local hoverScript=a.base.player.PlayerScripts:FindFirstChild("Scripts")
+    hoverScript=hoverScript and hoverScript:FindFirstChild("Game")
+    hoverScript=hoverScript and hoverScript:FindFirstChild("Hoverboard Manager")
+    local hoverManager=hoverScript and getsenv(hoverScript)
+    local ownedBoard=false
+    local nextBoardAttempt=0
+    local avoidRegion,avoidModel
+    local function body()
+        local c=a.base.player.Character
+        return c,c and c:FindFirstChild("HumanoidRootPart"),c and c:FindFirstChildOfClass("Humanoid")
+    end
+    local function flat(v)return Vector3.new(v.X,0,v.Z)end
+    local function distance(p,q)return (flat(p-q)).Magnitude end
+    local function crossesUpgrade(p,q)
+        if not avoidRegion or not avoidRegion.Parent then return false end
+        local center=avoidRegion.Position
+        if math.abs((p.Y+q.Y)/2-center.Y)>24 then return false end
+        local start,finish=flat(p-center),flat(q-center)
+        if start.Magnitude<18 then return finish.Magnitude<start.Magnitude end
+        local delta=finish-start
+        local t=delta:Dot(delta)>0 and math.clamp(-start:Dot(delta)/delta:Dot(delta),0,1)or 0
+        return (start+delta*t).Magnitude<18
+    end
+    local function protectUpgrade(model)
+        if avoidRegion and avoidRegion.Parent and avoidModel==model then return end
+        if avoidRegion then avoidRegion:Destroy()end
+        avoidRegion=nil;avoidModel=model;nav.routes={}
+        local machine=a.machines.GetAll("ChristmasRngTree")[1]
+        if not machine then return end
+        local region=Instance.new("Part")
+        region.Name="DuyDuyNoUpgradeRoute"
+        region.Anchored=true;region.CanCollide=false;region.CanTouch=false;region.CanQuery=false
+        region.Transparency=1;region.Size=Vector3.new(36,40,36)
+        region.Position=machine.Position+Vector3.new(0,8,0)
+        local modifier=Instance.new("PathfindingModifier")
+        modifier.Label="DuyDuyNoUpgrade";modifier.Parent=region
+        region.Parent=model
+        avoidRegion=region
+    end
+    local function currentZone(model,position)
+        if world.InsideYard(model,position) then return 0 end
+        return a.zones.ZoneAt(a.base.player) or 1
+    end
+    local function zoneFor(model,position)
+        if world.InsideYard(model,position) then return 0 end
+        for z=2,5 do if world.Inside(model,z,position) then return z end end
+        return 1
+    end
+    local ranks={[2]=3,[3]=2,[4]=1,[5]=1}
+    function nav.selectZone()
+        local selected=director.zone
+        local best=selected and a.zoneCmds.IsUnlocked(selected) and weather.Active(selected) and selected or nil
+        if director.enabled then
+            for z=2,5 do
+                if a.zoneCmds.IsUnlocked(z) and weather.Active(z) and (not best or ranks[z]>ranks[best]) then best=z end
+            end
+        else best=nil end
+        return best
+    end
+    local function floorAt(p,character)
+        local params=RaycastParams.new()
+        params.FilterType=Enum.RaycastFilterType.Exclude
+        params.FilterDescendantsInstances={character}
+        params.RespectCanCollide=true
+        local hit=workspace:Raycast(p+Vector3.new(0,4,0),Vector3.new(0,-10,0),params)
+        return hit and hit.Normal.Y>=0.75 and hit or nil
+    end
+    local function clearSegment(p,q,character)
+        if crossesUpgrade(p,q)then return false end
+        local delta=q-p
+        local length=flat(delta).Magnitude
+        if length<0.1 then return true end
+        local params=RaycastParams.new()
+        params.FilterType=Enum.RaycastFilterType.Exclude
+        params.FilterDescendantsInstances={character}
+        params.RespectCanCollide=true
+        local side=Vector3.new(-delta.Z,0,delta.X).Unit*1.4
+        for _,offset in ipairs({Vector3.zero,side,-side}) do
+            if workspace:Raycast(p+offset+Vector3.new(0,0.5,0),delta,params) then return false end
+        end
+        local previous
+        for i=0,math.ceil(length/2) do
+            local point=p:Lerp(q,i/math.max(1,math.ceil(length/2)))
+            local hit=floorAt(point,character)
+            if not hit or previous and math.abs(hit.Position.Y-previous)>1.4 then return false end
+            previous=hit.Position.Y
+        end
+        return true
+    end
+    local function valid(epoch)
+        return not stopped and nav.epoch==epoch and inEvent(a)
+    end
+    local function stopWalking()
+        local _,root,hum=body()
+        if clickController then clickController:CleanupPath()end
+        if controls and previousControlModule and controls.activeControlModule==clickModule then
+            controls:SwitchToController(previousControlModule)
+        end
+        previousControlModule=nil
+        if root and hum then hum:MoveTo(root.Position) end
+    end
+    local function drive(point)
+        if not controls then
+            local module=a.base.player.PlayerScripts:FindFirstChild("PlayerModule")
+            assert(module and module:FindFirstChild("ControlModule"),"Native movement controller unavailable")
+            controls=require(module):GetControls()
+            clickModule=require(module.ControlModule.ClickToMoveController)
+            clickController=controls:GetClickToMoveController()
+        end
+        if controls.activeControlModule~=clickModule then
+            previousControlModule=controls.activeControlModule
+            controls:SwitchToController(clickModule)
+        end
+        -- Native ClickToMove supplies the input vector used by hoverboard physics.
+        -- MoveTo on Humanoid alone has a zero input-vector magnitude on this build.
+        return clickController:MoveTo(point,false,true)
+    end
+    local function boardFor(distanceToGoal)
+        if not hoverManager then return end
+        local equipped=hover.IsEquipped(a.base.player)
+        if equipped and (not director.useHoverboard or distanceToGoal<14)then
+            hoverManager.Unequip(a.base.player)
+            ownedBoard=false
+        elseif not equipped and director.useHoverboard and distanceToGoal>28 and clock()>=nextBoardAttempt then
+            nextBoardAttempt=clock()+15
+            if hoverManager.LocalCanUseHoverboard()then
+                hoverManager.Equip(a.base.player)
+                ownedBoard=true
+                task.wait(0.2)
+            end
+        end
+        director.hoverboard=hover.IsEquipped(a.base.player)
+    end
+    function nav.stop()
+        nav.cancel()
+        if ownedBoard and hoverManager and hover.IsEquipped(a.base.player)then hoverManager.Unequip(a.base.player)end
+        ownedBoard=false
+        if avoidRegion then avoidRegion:Destroy();avoidRegion=nil end
+    end
+    function nav.cancel()
+        nav.epoch+=1
+        stopWalking()
+    end
+    local walk
+    local function recover(epoch)
+        if not valid(epoch) or clock()<(nav.recoveryAt or 0) then return false end
+        nav.recoveryAt=clock()+30
+        nav.recoveryNeeded=true;director.fast=false
+        stopWalking()
+        nav.routes={}
+        nav.requests={}
+        director.status="Replanning safe route to the hub"
         return false
     end
-    return true
+    local function transport(zone,epoch)
+        local instance=a.base.instance.Get()
+        if not instance or not valid(epoch) then return false end
+        local model=instance.model
+        local _,root=body()
+        if not root then return false end
+        local current=currentZone(model,root.Position)
+        if current==zone then return true end
+        if zone>1 and not a.zoneCmds.IsUnlocked(zone) then director.status="Zone locked";return false end
+        local target=(current~=1 and 1) or zone
+        local portal
+        if current==0 then portal=world.YardTeleport(model,world.YARD_RETURN_PAD) or world.YardTeleport(model,"Entrance")
+        elseif target==0 then portal=world.YardTeleport(model,world.YARD_HUB_PAD) or world.YardTeleport(model,"Entrance")
+        else portal=world.PortalPart(world.Portal(model,target==1 and current or target))end
+        if not portal then director.transportError="Native portal is not present";return false end
+        if distance(root.Position,portal.Position)>8 then
+            if not walk({position=portal.Position,owner="portal:"..current..":"..target,radius=3,zone=current},epoch)then return false end
+            if not valid(epoch)then return false end
+            _,root=body()
+            if not root then return false end
+            local actual=currentZone(model,root.Position)
+            if actual~=current then return actual==zone or transport(zone,epoch)end
+        end
+        -- This build has a walk-through Yard entrance instead of Yard pads.
+        if current==0 or target==0 then
+            local landing=world.YardTeleport(model,target==0 and world.YARD_ARRIVE or world.YARD_HUB_ARRIVE)
+            return landing and walk({position=landing.Position,owner="Yard entrance",radius=4,zone=current},epoch,true)or false
+        end
+        if target==1 and not world.Return(model,current)then
+            -- Part2 removed Return models. The live game uses the connecting
+            -- road back into the hub; its old Reset RPC rejects this entrance.
+            local center=world.ZoneTeleport(model,1)
+            if not center or not walk({position=center.Position,owner="Hub road",radius=5,zone=current},epoch,true)then return false end
+            return zone==1 or transport(zone,epoch)
+        end
+        if clock()<(nav.transportAt or 0)then return false end
+        nav.transportAt=clock()+3
+        stopWalking()
+        director.status="Using game portal to "..target
+        -- Usually walking onto the trigger already activates it. If it did not,
+        -- call that trigger's existing client handler while standing beside it.
+        -- This retains the game's proximity/unlock/side/debounce checks.
+        if (root.Position-portal.Position).Magnitude<=10 then
+            for _,connection in ipairs(getconnections(portal.Touched))do
+                local callback=connection.Function
+                if callback and debug.info(callback,"s"):find("ChristmasRngCmds.Zones",1,true)then
+                    callback(root)
+                    break
+                end
+            end
+        end
+        local deadline=clock()+5
+        repeat
+            if not valid(epoch) then return false end
+            _,root=body()
+            if root and currentZone(model,root.Position)==target then
+                nav.routes={}
+                director.transportError=nil
+                return target==zone or transport(zone,epoch)
+            end
+            task.wait(0.1)
+        until clock()>=deadline
+        director.transportError=director.transportError or "Native teleport was not confirmed"
+        return false
+    end
+    local function route(model,root,goal,key,character)
+        protectUpgrade(model)
+        local cached=nav.routes[key]
+        if cached and cached.model==model and distance(root.Position,cached.start)<7
+            and distance(goal,cached.goal)<3 then return cached.points end
+        local path=pathfinding:CreatePath({AgentRadius=2.2,AgentHeight=5,AgentCanJump=false,
+            AgentCanClimb=false,WaypointSpacing=7,Costs={DuyDuyNoUpgrade=math.huge}})
+        path:ComputeAsync(root.Position,goal)
+        if path.Status~=Enum.PathStatus.Success then return nil end
+        local points={}
+        for _,point in ipairs(path:GetWaypoints()) do
+            if point.Action==Enum.PathWaypointAction.Jump then return nil end
+            points[#points+1]=point.Position+Vector3.new(0,2.5,0)
+        end
+        for index=2,#points do if crossesUpgrade(points[index-1],points[index])then return nil end end
+        nav.routes[key]={model=model,start=root.Position,goal=goal,points=points}
+        return points
+    end
+    walk=function(request,epoch,acrossBoundary)
+        local character,root,hum=body()
+        local instance=a.base.instance.Get()
+        if not root or not hum or not instance or root.Anchored then return false end
+        if not acrossBoundary and currentZone(instance.model,root.Position)~=request.zone then
+            if not transport(request.zone,epoch) then return false end
+            character,root,hum=body()
+            if not root or not hum then return false end
+        end
+        local goal=request.position
+        if distance(root.Position,goal)<=request.radius and math.abs(root.Position.Y-goal.Y)<9 then return true end
+        boardFor(distance(root.Position,goal))
+        if request.radius>4 then
+            local toward=flat(root.Position-goal)
+            if toward.Magnitude>0 then goal+=toward.Unit*(request.radius*0.4)end
+        end
+        local groundParams=RaycastParams.new()
+        groundParams.FilterType=Enum.RaycastFilterType.Exclude
+        groundParams.FilterDescendantsInstances={character}
+        groundParams.RespectCanCollide=true
+        local rayStart=Vector3.new(goal.X,math.max(root.Position.Y+12,goal.Y+12),goal.Z)
+        local ground=workspace:Raycast(rayStart,Vector3.new(0,-200,0),groundParams)
+        if not ground or ground.Normal.Y<0.75 then director.status="Destination has no safe floor";return false end
+        goal=ground.Position+Vector3.new(0,hum.HipHeight+root.Size.Y/2,0)
+        local points=route(instance.model,root,goal,request.owner,character)
+        if not points then
+            director.status="No safe walk route"
+            if nav.failedOwner~=request.owner then nav.failedOwner=request.owner;nav.failedAt=clock()end
+            if clock()-(nav.failedAt or clock())>=7 then
+                director.recoveries+=1;recover(epoch);nav.failedAt=clock()
+            end
+            return false
+        end
+        nav.failedOwner,nav.failedAt=nil,nil
+        director.status="Walking: "..request.owner
+        local anchor=root.Position
+        local progressAt=clock()
+        local stuckAfter=random:NextNumber(5,10)
+        local amplitude=random:NextNumber(0.35,1.15)
+        local sign=random:NextInteger(0,1)==0 and -1 or 1
+        for index=2,#points do
+            if not valid(epoch) then return false end
+            local point=points[index]
+            local following=points[math.min(index+1,#points)]
+            -- Keep turns intact; move through shallow bends without braking.
+            local delta=flat(point-root.Position)
+            if delta.Magnitude>4 and index<#points then
+                local side=Vector3.new(-delta.Z,0,delta.X).Unit
+                local candidate=point+side*(amplitude*sign)
+                if clearSegment(root.Position,candidate,character) and clearSegment(candidate,following,character) then
+                    point=candidate;sign=-sign;amplitude=random:NextNumber(0.35,1.15)
+                end
+            end
+            if not drive(point)then director.status="Native movement path refused";stopWalking();return false end
+            local issuedAt=clock()
+            while valid(epoch) do
+                local _,liveRoot,liveHum=body()
+                if liveRoot~=root or liveHum~=hum or hum.Health<=0 then return false end
+                if director.hoverboard and distance(root.Position,goal)<14 then boardFor(0)end
+                if distance(root.Position,request.position)<=request.radius and math.abs(root.Position.Y-goal.Y)<9 then return true end
+                local speed=math.max(hum.WalkSpeed,flat(root.AssemblyLinearVelocity).Magnitude)
+                local threshold=index==#points and 1.8 or math.clamp(speed*0.1,1.8,4)
+                if distance(root.Position,point)<=threshold then break end
+                if distance(root.Position,anchor)>5.5 then
+                    anchor=root.Position;progressAt=clock();stuckAfter=random:NextNumber(5,10)
+                end
+                if clock()-progressAt>=stuckAfter then
+                    director.recoveries+=1
+                    director.status="Stuck: native hub recovery"
+                    nav.routes={}
+                    -- Replan toward the hub; only existing game portals transport.
+                    recover(epoch)
+                    return false
+                end
+                if clock()-issuedAt>=3 then drive(point);issuedAt=clock() end
+                run.Heartbeat:Wait()
+            end
+        end
+        return distance(root.Position,request.position)<=request.radius
+    end
+    function nav.request(position,owner,radius,zone)
+        local instance=a.base.instance.Get()
+        local _,root=body()
+        if not instance or not root then return false end
+        zone=zone or zoneFor(instance.model,position)
+        if director.zone and (zone~=director.zone or owner~="stationLoot" and owner~="chest") then return false end
+        if currentZone(instance.model,root.Position)==zone and distance(root.Position,position)<=(radius or 7)
+            and (owner=="chest"or math.abs(root.Position.Y-position.Y)<9) then
+            nav.requests[owner]=nil;nav.lastTask=clock()
+            return true
+        end
+        local old=nav.requests[owner]
+        nav.requests[owner]={position=position,owner=owner,radius=radius or 7,zone=zone,
+            created=old and old.created or clock(),seen=clock()}
+        return false
+    end
+    function nav.start()
+        if nav.worker then return end
+        nav.worker=task.defer(function()
+            while not stopped do
+                local ok,problem=pcall(function()
+                    if not inEvent(a) then director.fast=false;director.boosting=false;return end
+                    local selected=nav.selectZone()
+                    if selected~=director.zone then
+                        director.zone=selected;director.fast=false;nav.cancel();nav.requests={}
+                    end
+                    local instance=a.base.instance.Get()
+                    local _,root=body()
+                    if not instance or not root then return end
+                    local zone=currentZone(instance.model,root.Position)
+                    director.fast=selected==2 and zone==2 and weather.Active(2)~=nil
+                    director.boosting=selected~=nil and zone==selected and weather.Active(selected)~=nil
+                    local request
+                    for owner,item in pairs(nav.requests) do
+                        if clock()-item.seen>12 or selected and (item.zone~=selected or owner~="stationLoot" and owner~="chest") then
+                            nav.requests[owner]=nil
+                        elseif not request or item.created<request.created then request=item end
+                    end
+                    if nav.recoveryNeeded then
+                        local center=world.ZoneTeleport(instance.model,1)
+                        if center then request={owner="Hub recovery road",position=center.Position,radius=5,zone=zone,acrossBoundary=true}end
+                    elseif selected then
+                        if not request then
+                            local piece
+                            if enabled.EventAutoCollectStationLoot and clock()-(nav.lootVisit[selected] or -300)>=300 then
+                                piece=world.CollectPad(instance.model,selected)
+                                if piece then request={owner="boostLoot",position=piece.Position,radius=2,zone=selected} end
+                            end
+                            if not request then
+                                piece=world.LuckChest(instance.model,selected) or world.Ground(instance.model,selected)
+                                local position=piece and (piece:IsA("BasePart") and piece.Position or piece:GetPivot().Position)
+                                if position then request={owner="boostStand",position=position,radius=12,zone=selected} end
+                            end
+                        end
+                    elseif director.enabled and not request and clock()-nav.lastTask>2 then
+                        local field=world.YardField(instance.model)
+                        local present=world.PresentAnchor(instance.model)
+                        if field and present then
+                            -- Stand on the field near the present; never inside its collision.
+                            local delta=flat(field.Position-present.Position)
+                            local position=present.Position+(delta.Magnitude>0 and delta.Unit*18 or Vector3.new(18,0,0))
+                            request={owner="Mega Present idle",position=position,radius=6,zone=0}
+                        end
+                    end
+                    if request then
+                        local epoch=nav.epoch
+                        local arrived=walk(request,epoch,request.acrossBoundary)
+                        stopWalking()
+                        if arrived and request.owner=="Hub recovery road"then nav.recoveryNeeded=false end
+                        if arrived and request.owner=="boostLoot" then
+                            task.wait(0.25) -- Native collect-pad watcher ticks every 0.15s.
+                            if valid(epoch)then nav.lootVisit[selected]=clock()end
+                        end
+                        if arrived then
+                            if request.owner=="Mega Present idle"then director.status="Idle at Mega Present"
+                            elseif selected then director.status="Enjoying zone "..selected
+                            else director.status="Arrived: "..request.owner end
+                        end
+                    end
+                end)
+                director.lastError=not ok and tostring(problem) or nil
+                if not ok then stopWalking()end
+                task.wait(ok and 0.2 or 2)
+            end
+            stopWalking();nav.worker=nil
+        end)
+        -- Monitor independently so an active route can be preempted at once.
+        nav.monitor=task.defer(function()
+            while not stopped do
+                local ok,selected=pcall(nav.selectZone)
+                if nav.recovering then director.fast=false;task.wait(0.2);continue end
+                if ok and selected~=director.zone then
+                    director.zone=selected;director.fast=false;nav.requests={};nav.cancel()
+                end
+                local instance=a.base.instance.Get()
+                local _,root=body()
+                director.fast=ok and selected==2 and instance~=nil and root~=nil
+                    and currentZone(instance.model,root.Position)==2 and weather.Active(2)~=nil
+                director.boosting=ok and selected~=nil and instance~=nil and root~=nil
+                    and currentZone(instance.model,root.Position)==selected and weather.Active(selected)~=nil
+                task.wait(0.2)
+            end
+        end)
+    end
+    director.navigation=nav
+    director.SetHoverboard=function(on)
+        director.useHoverboard=on==true
+        if not on and ownedBoard and hoverManager then hoverManager.Unequip(a.base.player);ownedBoard=false end
+    end
+    director.SetEnabled=function(on)director.enabled=on==true;nav.cancel();nav.start()end
+    director.IsPriority=function()return director.zone~=nil end
+    return nav
+end
+local function getNavigation(a)
+    if not navigation then navigation=createNavigation(a) end
+    navigation.start()
+    return navigation
+end
+function director.SetEnabled(on)
+    director.enabled=on==true
+    getNavigation(automationDependencies())
+end
+function director.IsPriority()return director.zone~=nil end
+approach=function(a,position,owner,radius,zone)
+    return getNavigation(a).request(position,owner,radius,zone)
+end
+atMachine=function(name,owner)
+    if director.zone then return false end
+    local a=automationDependencies()
+    local instance=a.base.instance.Get()
+    local machine
+    for _,candidate in ipairs(a.machines.GetAll(name))do
+        if candidate.ParentID=="ChristmasRng" then machine=candidate;break end
+    end
+    if not instance or not machine then return false end
+    local position=machine._machine and machine._machine.padPosition or machine.Position
+    return approach(a,position,owner,2.5,1) and a.machines.CanUse(name)==true
+end
+nativeFunction=function(root,name)
+    local seen={}
+    local function visit(value,depth)
+        if seen[value] or depth>10 then return end
+        seen[value]=true
+        if type(value)=="function"then
+            if debug.info(value,"n")==name then return value end
+            for _,up in ipairs(debug.getupvalues(value))do
+                if type(up)=="function"then local found=visit(up,depth+1);if found then return found end end
+            end
+        elseif type(value)=="table"then
+            for _,fn in pairs(value)do if type(fn)=="function"then local found=visit(fn,depth+1);if found then return found end end end
+        end
+    end
+    return visit(root,0)
+end
+nativeButton=function(root,predicate)
+    if not root then return false end
+    for _,button in ipairs(root:GetDescendants())do
+        if button:IsA("GuiButton")then
+            local visible=true
+            local parent=button
+            while parent and parent~=root.Parent do
+                if parent:IsA("GuiObject")and not parent.Visible or parent:IsA("LayerCollector")and not parent.Enabled then visible=false;break end
+                parent=parent.Parent
+            end
+            if visible then
+                for _,connection in ipairs(getconnections(button.Activated))do
+                    local callback=connection.Function
+                    if callback and predicate(button,callback)then
+                        -- Invoke the exact native client button handler, including
+                        -- its guards/UI state; never move or click the OS mouse.
+                        callback()
+                        return true
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+local diceUsing=false
+local diceUseNext={}
+useInventoryDice=function(a,id)
+    if diceUsing or clock()<(diceUseNext[id]or 0)then return false end
+    local data=a.save.Get()
+    for uid,entry in pairs(data and data.Inventory and data.Inventory.Misc or {})do
+        if entry.id==id then
+            local item=a.items.From("Misc",table.clone(entry)):SetUID(uid)
+            local module=game:GetService("ReplicatedStorage").Library.Client.UI.ActionMenu.Misc:FindFirstChild(id)
+            assert(module,"Native dice inventory action unavailable: "..id)
+            local can,action
+            require(module).Apply({item=item,AddActionWithIncrement=function(_,name,_,allowed,callback)
+                if name=="Use"then can,action=allowed,callback end
+            end})
+            if action and can(1)then
+                diceUsing=true;diceUseNext[id]=clock()+2
+                local ok,problem=pcall(action,1)
+                diceUsing=false
+                if not ok then error(problem,0)end
+                return true
+            end
+        end
+    end
+    return false
+end
+local nextIceAttempt=0
+useSpeedDice=function()
+    if not speedZoneActive() or clock()<nextIceAttempt then return end
+    nextIceAttempt=clock()+2
+    local a=automationDependencies()
+    local id="Fire Dice V3"
+    local keep=0
+    for _,rule in ipairs(automation.useDice)do
+        if rule.id==id then
+            if rule.enabled==false then return end
+            keep=math.max(keep,rule.keep or 0)
+        end
+    end
+    if not a.dice.BuffActive(id) and amount(a,a.items.Misc(id))>keep and speedZoneActive() then
+        useInventoryDice(a,id)
+    end
 end
 local function buyDiceStep()
     local a=automationDependencies()
@@ -719,7 +1291,12 @@ local function buyDiceStep()
                 if not machine then return 3 end
                 if not approach(a,machine.Position,"merchant") then return 0.5 end
                 if not a.machines.CanUse(machine.MachineName) then return 2 end
-                a.network.Invoke("Merchant_RequestPurchase",id,tonumber(slot),false,shop.Seed)
+                local gui=require(game:GetService("ReplicatedStorage").Library.Client.GUI).Merchant()
+                nativeButton(gui,function(button,callback)
+                    if button.Name~="Buy" and button.Name~="BuyButton"then return false end
+                    for _,value in ipairs(debug.getupvalues(callback))do if tostring(value)==tostring(slot)then return true end end
+                    return false
+                end)
                 return 2
             end
         end
@@ -766,6 +1343,7 @@ end
 local function chestStep()
     local a=automationDependencies()
     if not inEvent(a) then clearChestTarget();return 2 end
+    if not director.zone then clearChestTarget();return 1 end
     local currentInstance=a.base.instance.Get()
     if chestInstance and chestInstance~=currentInstance then clearChestTarget() end
     local things=workspace:FindFirstChild("__THINGS")
@@ -778,7 +1356,11 @@ local function chestStep()
         chestTargetUid=chestTargetModel:GetAttribute("BreakableUID") or chestTargetUid
     end
     local target=chestTargetUid and a.front.Get(chestTargetUid)
-    if chestTargetUid and (not isEventChest(target,a) or target.model~=chestTargetModel) then
+    local function inSelected(candidate)
+        return isEventChest(candidate,a) and a.chestWorld.Inside(currentInstance.model,director.zone,
+            candidate.position or candidate.model:GetPivot().Position)
+    end
+    if chestTargetUid and (not inSelected(target) or target.model~=chestTargetModel) then
         clearChestTarget()
         target=nil
     end
@@ -786,7 +1368,7 @@ local function chestStep()
     for _,model in ipairs(folder:GetChildren()) do
         local uid=model:GetAttribute("BreakableUID")
         local candidate=uid and a.front.Get(uid)
-        if isEventChest(candidate,a) then
+        if inSelected(candidate) then
             chestTargetUid,chestTargetModel,chestInstance=uid,candidate.model,currentInstance
             target=candidate
             break
@@ -795,7 +1377,9 @@ local function chestStep()
     end
     if target then
         local position=target.position or target.model:GetPivot().Position
-        if approach(a,position,"chest") then tapChest(chestTargetUid,false) end
+        local nav=getNavigation(a)
+        if enabled.EventAutoCollectStationLoot and clock()-(nav.lootVisit[director.zone] or -300)>=300 then return 0.5 end
+        if approach(a,position,"chest",18,director.zone) then tapChest(chestTargetUid,false) end
         return 0.5
     end
     return 2
@@ -822,6 +1406,14 @@ local function piecePosition(piece)
     return nil
 end
 local stationPetCache={}
+local stationSelection
+local function cancelStationSelection()
+    local pending=stationSelection
+    stationSelection=nil
+    if pending and pending.selector.SessionId()==pending.session then
+        nativeButton(pending.gui,function(button)return button.Name=="Close"end)
+    end
+end
 local function sameScalarEntry(a,b)
     if not a then return false end
     for key,value in pairs(b)do
@@ -844,6 +1436,32 @@ local function stationStep()
     local instance=a.base.instance.Get()
     local data=a.save.Get()
     if not instance or not data then return 2 end
+    local lib=game:GetService("ReplicatedStorage").Library
+    local selector=require(lib.Client.UI.InventorySelect)
+    local selectGui=a.base.player.PlayerGui:FindFirstChild("InventorySelect")
+    if stationSelection then
+        if director.zone or clock()>stationSelection.deadline then
+            cancelStationSelection();return 1
+        end
+        if selector.SessionId()~=stationSelection.session then stationSelection=nil;return 1 end
+        if not stationSelection.picked then
+            local uid=stationSelection.uid
+            stationSelection.picked=nativeButton(selectGui,function(button,callback)
+                if button.Name==uid or button:GetAttribute("UID")==uid then return true end
+                for _,up in ipairs(debug.getupvalues(callback))do
+                    if up==uid then return true end
+                    if type(up)=="table" and type(up.GetUID)=="function" and up:GetUID()==uid then return true end
+                end
+                return false
+            end)
+        elseif selector.HasSelection()then
+            nativeButton(selectGui,function(button)return button.Name=="Confirm"end)
+            stationSelection=nil
+        end
+        return 0.5
+    end
+    if director.zone then return 1 end
+    if selectGui and selectGui.Enabled then return 2 end
     local records=data.ChristmasRng and data.ChristmasRng.Stations or {}
     local best
     local powers={}
@@ -883,12 +1501,23 @@ local function stationStep()
             end
             if free or weakest and best.power>weakest.power then
                 local position=piecePosition(s.world.ManagePiece(instance.model,zone))
-                if not position or not approach(a,position,"station",8) then return 1 end
+                if not position or not approach(a,position,"station",8,zone) then return 1 end
+                local panel=require(lib.Client.ChristmasRngCmds.StationPanel)
+                panel.Open(zone)
+                local gui=require(lib.Client.MachineScreens).Get(panel.MACHINE)
                 if free then
-                    instance:InvokeCustom("ChristmasRng_StationPut",zone,{best.uid})
+                    if nativeButton(gui,function(button)
+                        local title=button:FindFirstChild("Title")
+                        return button.Name:match("^Slot%d+$")~=nil and title and title:IsA("TextLabel")and title.Text=="Add Pet!"
+                    end)then
+                        task.wait(0.2)
+                        stationSelection={uid=best.uid,session=selector.SessionId(),deadline=clock()+8,selector=selector,gui=selectGui}
+                    end
                 else
-                    -- One pull per tick. Re-read the replicated inventory before the next put.
-                    instance:InvokeCustom("ChristmasRng_StationPull",zone,weakest.uid)
+                    nativeButton(gui,function(_,callback)
+                        for _,up in ipairs(debug.getupvalues(callback))do if up==weakest.uid then return true end end
+                        return false
+                    end)
                 end
                 return 2
             end
@@ -899,20 +1528,30 @@ end
 local nextStationLoot=clock()+300
 local lootZone=2
 local function collectStationStep()
-    if clock()<nextStationLoot then return 1 end
     local s=stationDependencies()
     local a=s.a
     if not inEvent(a) then return 2 end
     local instance=a.base.instance.Get()
     if not instance then return 2 end
+    if director.zone then
+        local nav=getNavigation(a)
+        local zone=director.zone
+        if clock()-(nav.lootVisit[zone] or -300)<300 then return 1 end
+        local piece=s.world.CollectPad(instance.model,zone)
+        if piece and approach(a,piece.Position,"stationLoot",2,zone)then
+            -- Native station worker collects when the character stands on its pad.
+            nav.lootVisit[zone]=clock()
+        end
+        return 1
+    end
+    if clock()<nextStationLoot then return 1 end
     while lootZone<=5 do
         local zone=lootZone
         if opened(a,zone) then
             local piece=s.world.CollectPad(instance.model,zone) or s.world.ManagePiece(instance.model,zone)
             local position=piecePosition(piece)
             if position then
-                if not approach(a,position,"stationLoot",8) then return 1 end
-                instance:InvokeCustom("ChristmasRng_StationClaim",zone)
+                if not approach(a,position,"stationLoot",2,zone) then return 1 end
             end
         end
         lootZone+=1
@@ -933,7 +1572,18 @@ local function elfStep()
     local spot=instance:GetAttribute("ChristmasRngElfSpot")
     if type(zone)~="number" or not opened(a,zone) or type(spot)~="number" then return 5 end
     local position=piecePosition(s.world.ElfSpot(instance.model,spot))
-    if position and approach(a,position,"elf",8) then instance:InvokeCustom("ChristmasRng_ElfFind") end
+    if position and approach(a,position,"elf",8,zone) then
+        local native=require(game:GetService("ReplicatedStorage").Library.Client.ChristmasRngCmds.Elf)
+        local refresh=nativeFunction(native,"refresh")
+        local handler=nativeFunction(native,"onInteract")
+        if refresh and handler then
+            for _,value in ipairs(debug.getupvalues(refresh))do
+                if type(value)=="table"and value.Spot==spot and value.Model and value.Model.Parent then
+                    handler(instance,value.Model);break
+                end
+            end
+        end
+    end
     return 3
 end
 local nextBoardRefresh=0
@@ -997,14 +1647,16 @@ for flag,step in pairs({EventAutoOpenZone=openZoneStep,EventAutoCraftPotion=craf
     EventAutoBuyDice=buyDiceStep,EventAutoBreakChest=chestStep,EventAutoStation=stationStep,
     EventAutoCollectStationLoot=collectStationStep,EventAutoElfToday=elfStep}) do
     features[flag]={default=false,duy=function(on)
-        if flag=="EventAutoStation" and not on then table.clear(stationPetCache)end
+        if flag=="EventAutoStation" and not on then table.clear(stationPetCache);cancelStationSelection()end
         if flag=="EventAutoBreakChest" and not on then clearChestTarget() end
         if flag=="EventAutoCollectStationLoot" and on and not enabled[flag] then
             nextStationLoot=clock()+300
             lootZone=2
         end
         setEventToggle(flag,on,function()
-            if flag~="EventAutoUsePotion" and flag~="EventAutoUseDice" and peppermintPriority() then return 0.5 end
+            if director.zone and flag~="EventAutoUsePotion" and flag~="EventAutoUseDice"
+                and flag~="EventAutoBreakChest" and flag~="EventAutoCollectStationLoot"
+                and not(flag=="EventAutoStation"and stationSelection) then return 0.5 end
             if mutating then return 0.2 end
             mutating=true
             local ok,result=pcall(step)
@@ -1016,6 +1668,10 @@ for flag,step in pairs({EventAutoOpenZone=openZoneStep,EventAutoCraftPotion=craf
 end
 function features.Stop()
     stopped=true
+    cancelStationSelection()
+    director.fast=false
+    director.boosting=false
+    if navigation then navigation.stop();table.clear(navigation.requests)end
     if releaseManualRollGuard then releaseManualRollGuard();releaseManualRollGuard=nil end
     local env=getgenv()
     if env.DuyDuyEventAutoRollOwner==features then env.DuyDuyEventAutoRollOwner=nil end
