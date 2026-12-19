@@ -2137,7 +2137,7 @@ local function startAntiAfk()
  local connections={}
  local pulse,release
  local methods={}
- local status={attempts=0,confirmed=0,lastInputAt=os.clock(),lastEngineIdle=0}
+ local status={attempts=0,confirmed=0,lastInputAt=os.clock(),lastEngineIdle=0,key="KeypadPlus"}
  env.DuyDuy209AntiAfkStatus=status
  local function add(name,prepare)
   methods[#methods+1]={name=name,prepare=prepare}
@@ -2147,14 +2147,14 @@ local function startAntiAfk()
  if ok and virtual then
   add("VirtualInput",function()
    if input:GetFocusedTextBox() then return end
-   return function(down)virtual:SendKey(down,Enum.KeyCode.Space,false)end
+   return function(down)virtual:SendKey(down,Enum.KeyCode.KeypadPlus,false)end
   end)
  end
  local managerOk,manager=pcall(function()return game:GetService("VirtualInputManager")end)
  if managerOk and manager then
   add("VirtualInputManager",function()
    if input:GetFocusedTextBox() then return end
-   return function(down)manager:SendKeyEvent(down,Enum.KeyCode.Space,false,game)end
+   return function(down)manager:SendKeyEvent(down,Enum.KeyCode.KeypadPlus,false,game)end
   end)
  end
  local userOk,user=pcall(function()return game:GetService("VirtualUser")end)
@@ -2172,7 +2172,7 @@ local function startAntiAfk()
  if type(keypress)=="function" and type(keyrelease)=="function" then
   add("Native",function()
    if input:GetFocusedTextBox() or (type(isrbxactive)=="function" and not isrbxactive()) then return end
-   return function(down)if down then keypress(0x20) else keyrelease(0x20) end end
+   return function(down)if down then keypress(0x6B) else keyrelease(0x6B) end end -- VK_ADD
   end)
  end
  local function observed(event)
