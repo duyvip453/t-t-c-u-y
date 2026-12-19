@@ -270,6 +270,7 @@ gui.ScreenInsets = Enum.ScreenInsets.None
 gui.DisplayOrder = 1500
 gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 local controller = {gui=gui,registry=registry,stopped=false}
+controller.zoneDirector=features.ZoneDirector
 local settings
 
 
@@ -281,8 +282,8 @@ local function configureBackground(registerBackground)
      "setting.lua must return Configure, Stop and Defaults")
     local background=settings.Configure(launchConfig,gui)
     if features.SetPriorityReader and background.AutoPeppermintSpeed then
-        if background.AutoPeppermintSpeed.SetChestReader and features.HasActiveChest then
-            background.AutoPeppermintSpeed.SetChestReader(features.HasActiveChest)
+        if background.AutoPeppermintSpeed.SetDirector and features.ZoneDirector then
+            background.AutoPeppermintSpeed.SetDirector(features.ZoneDirector)
         end
         features.SetPriorityReader(background.AutoPeppermintSpeed.IsPriority)
     end
@@ -1012,6 +1013,7 @@ end
 -- [UI-15] EDIT HERE: KHAI BÁO NÚT — logic cùng tên đặt trong event 1.lua
 -- BACKGROUND: không có nút; tải độc lập từ repo này.
 configureBackground(registerBackground)
+registry:Alias("AutoBoostZones","AutoPeppermintSpeed")
 createRulesInput("EventCraftPotionRules","Craft potion rules (JSON)","craftPotions")
 createRulesInput("EventUsePotionRules","Use potion rules (JSON)","usePotions")
 createRulesInput("EventUseDiceRules","Use dice rules (JSON)","useDice")
