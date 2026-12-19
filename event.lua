@@ -170,6 +170,12 @@ local jobs={}
 local enabled:{[string]:boolean}={}
 local eventApi,rollConnection
 local nextRoll=0
+local ownRollEvent=false
+local rollStartedAt
+local pendingRoll
+local releaseRollOwner
+local rollRuntime={attempts=0,accepted=0,rejected=0,completed=0}
+local rollFailureStreak=0
 local priorityReader
 function features.SetPriorityReader(reader)
     assert(type(reader)=="function","Priority reader must be a function")
@@ -187,15 +193,25 @@ local function eventDependencies()
         roll=use(lib.Client.RngEggCmds),front=use(lib.Client.RngEggFrontend),
         eggs=use(lib.Directory.RngEggs),tree=use(lib.Util.ChristmasRngTree),
         upgrades=use(lib.Client.ChristmasRngTreeCmds),instance=use(lib.Client.InstancingCmds),
+        network=use(lib.Client.Network),save=use(lib.Client.Save),
         player=game:GetService("Players").LocalPlayer,
     }
+    -- The native UI owns its Auto/Hide workers. Resolve its real entry points
+    -- once so the script can take ownership without stacking two roll loops.
+    local scripts=eventApi.player.PlayerScripts:FindFirstChild("Scripts")
+    local gameScripts=scripts and scripts:FindFirstChild("Game")
+    local rng=gameScripts and gameScripts:FindFirstChild("Rng")
+    local native=rng and rng:FindFirstChild("RngEgg Opening (UI & Interact)")
+    if native and type(getsenv)=="function" then eventApi.nativeRollUI=getsenv(native)end
     return eventApi
 end
 local function observeRolls(api)
     if rollConnection then return end
     rollConnection=api.roll.Rolled:Connect(function(definition)
         if definition and definition._id=="ChristmasRng" then
-            nextRoll=clock()+api.roll.ComputeCooldown(definition)+0.1
+            if ownRollEvent then ownRollEvent=false;return end
+            rollStartedAt=nil
+            nextRoll=clock()+api.roll.ComputeCooldown(definition)
         end
     end)
 end
@@ -217,20 +233,107 @@ function features.EnterEvent(cancelled)
     end
     return false,stopped and "Startup cancelled" or "Christmas RNG entry was not confirmed within 30 seconds"
 end
--- [RNG-ROLL] Dùng API gốc, giữ khóa/reveal/guard/cooldown; không sửa xác suất hoặc animation.
-local function rollStep(api)
-    if api.instance.GetInstanceID()~="ChristmasRng" then return 1 end
-    local roll=api.roll
-    if clock()<nextRoll or roll.IsRollingHidden() or roll.IsStoppingHiddenRoll()
-        or roll.IsRevealing() or roll.UpgradesOpen() or roll.PressGuarded() then return 0.2 end
-    local definition=api.eggs.ChristmasRng
-    nextRoll=clock()+roll.ComputeCooldown(definition)+0.1
-    local ok,_,result=roll.Roll("ChristmasRng")
-    if ok and result then
-        api.front.PlayAnimation("ChristmasRng",result)
-        roll.Pressed:FireAsync(definition,result)
+-- [RNG-ROLL] Native Roll owns rewards/locks; finish only the native reveal
+-- bookkeeping, without constructing the visual animation or changing speed.
+local function prepareFastRoll(api)
+    if not api.finishRoll then
+        local env=getfenv(api.front.PlayAnimation)
+        local items,clear=env.pressItems,env.clearHidden
+        assert(type(items)=="function" and type(clear)=="function","Native RNG reward cleanup unavailable")
+        api.finishRoll=function(result)clear(items(result))end
     end
-    return ok and 0.2 or 1
+    if not releaseRollOwner then
+        local native=api.nativeRollUI
+        local hidden=api.roll.IsRollingHidden()
+        local auto=hidden
+        if native and type(native.enableAuto)=="function" and debug and debug.getupvalues then
+            for _,value in ipairs(debug.getupvalues(native.enableAuto))do
+                if value==api.eggs.ChristmasRng then auto=true;break end
+            end
+        end
+        if auto then
+            assert(native and type(native.disableAuto)=="function","Stop native Auto Roll before enabling script Auto Roll")
+            native.disableAuto()
+        end
+        -- Same one-time Auto Roll protocol as native enableAuto, without its
+        -- second loop. The server-owned RngAutoRolling flag grants AutoRollSpeed.
+        local armed=api.network and api.save and type(api.roll.GetPower)=="function"
+            and api.roll.GetPower(api.eggs.ChristmasRng,"AutoRoll")>0
+        if armed then api.network.Fire("BZ_Arm")end
+        rollRuntime.autoMode=armed==true
+        releaseRollOwner=function()
+            releaseRollOwner=nil
+            local owner=getgenv().DuyDuyEventAutoRollOwner
+            local mayRestore=not owner or owner==features
+            if armed and mayRestore then api.network.Fire("VH_Disarm")end
+            rollRuntime.autoMode=false
+            if auto and mayRestore and input.resumeNativeRoll==true then
+                native.enableAuto(api.eggs.ChristmasRng)
+                if hidden then native.enableHiddenRolls()end
+            end
+        end
+    end
+    if rollRuntime.autoMode and not api.save.Get().RngAutoRolling then return false end
+    return true
+end
+local function finishPendingRoll(api)
+    local result=pendingRoll
+    if not result then return end
+    if not result.cleaned then
+        api.finishRoll(result.summary)
+        result.cleaned=true
+    end
+    if not result.landed then
+        api.roll.Landed:FireAsync(result.definition)
+        result.landed=true
+    end
+    if not result.pressed then
+        api.roll.Pressed:FireAsync(result.definition,result.summary)
+        result.pressed=true
+    end
+    pendingRoll=nil
+    rollRuntime.completed+=1
+end
+local function rollStep(api)
+    finishPendingRoll(api)
+    if api.instance.GetInstanceID()~="ChristmasRng" then
+        if releaseRollOwner then releaseRollOwner()end
+        return 1
+    end
+    if not prepareFastRoll(api)then return 0.05 end
+    local roll=api.roll
+    local definition=api.eggs.ChristmasRng
+    -- Recompute while waiting: potion/weather speed can change mid-cycle.
+    local cooldown=roll.ComputeCooldown(definition)
+    rollRuntime.cooldown=cooldown
+    if rollStartedAt then nextRoll=rollStartedAt+cooldown end
+    if clock()<nextRoll then return math.min(0.1,math.max(0.01,nextRoll-clock()))end
+    if roll.IsRollingHidden() or roll.IsStoppingHiddenRoll()or roll.IsRevealing()
+        or roll.UpgradesOpen()or roll.PressGuarded()then return 0.05 end
+    rollStartedAt=clock()
+    nextRoll=rollStartedAt+cooldown
+    ownRollEvent=true
+    rollRuntime.attempts+=1
+    local call=table.pack(pcall(roll.Roll,"ChristmasRng"))
+    if not call[1]then ownRollEvent=false;rollStartedAt=nil;nextRoll=clock()+1;error(call[2],0)end
+    local ok,message,result=call[2],call[3],call[4]
+    rollRuntime.lastLatency=clock()-rollStartedAt
+    if ok and result then
+        rollFailureStreak=0
+        rollRuntime.accepted+=1
+        rollRuntime.lastError=nil
+        pendingRoll={definition=definition,summary=result}
+        finishPendingRoll(api)
+    else
+        ownRollEvent=false
+        rollRuntime.rejected+=1
+        rollRuntime.lastError=message or "Roll was not accepted"
+        -- A refusal is not a completed roll; back off instead of hammering.
+        rollFailureStreak=math.min(rollFailureStreak+1,6)
+        rollStartedAt=nil
+        nextRoll=clock()+math.min(5,math.max(0.1,cooldown*0.25)*2^(rollFailureStreak-1))
+    end
+    return math.min(0.1,math.max(0.01,nextRoll-clock()))
 end
 -- [RNG-UPGRADE] Chỉ nút có prerequisite, chưa sở hữu và đủ tiền; rẻ trước, mỗi lần một nút.
 local progressZones
@@ -278,9 +381,12 @@ local function setEventToggle(flag,on,step)
     enabled[flag]=on==true
     if not on or stopped or jobs[flag] then return end
     jobs[flag]=task.defer(function()
-        while enabled[flag] and not stopped do
+        local ownedApi
+        while enabled[flag] and not stopped or flag=="EventAutoRoll" and pendingRoll do
             local ok,delay=pcall(function()
-                local api=eventDependencies()
+                local api=ownedApi or eventDependencies()
+                ownedApi=api
+                if flag=="EventAutoRoll" and (stopped or not enabled[flag])then finishPendingRoll(api);return 0.05 end
                 if flag=="EventAutoRoll" then observeRolls(api) end
                 return step(api)
             end)
@@ -291,10 +397,22 @@ local function setEventToggle(flag,on,step)
             task.wait(ok and delay or 5)
         end
         jobs[flag]=nil
-        if flag=="EventAutoRoll" and rollConnection then rollConnection:Disconnect();rollConnection=nil end
+        if flag=="EventAutoRoll" then
+            if rollConnection then rollConnection:Disconnect();rollConnection=nil end
+            if releaseRollOwner then releaseRollOwner()end
+        end
     end)
 end
-features.EventAutoRoll={default=false,duy=function(on)setEventToggle("EventAutoRoll",on,rollStep)end}
+features.EventAutoRoll={default=false,duy=function(on)
+    local env=getgenv()
+    if on and not stopped then
+        local previous=env.DuyDuyEventAutoRollOwner
+        if previous and previous~=features and previous.EventAutoRoll then previous.EventAutoRoll.duy(false)end
+        env.DuyDuyEventAutoRollOwner=features
+    elseif env.DuyDuyEventAutoRollOwner==features then env.DuyDuyEventAutoRollOwner=nil end
+    setEventToggle("EventAutoRoll",on,rollStep)
+end}
+features.EventAutoRoll.metrics=rollRuntime
 features.EventAutoUpgrade={default=false,duy=function(on)setEventToggle("EventAutoUpgrade",on,upgradeStep)end}
 
 -- [RNG-AUTOMATION] Configuration is applied before toggles through the UI registry.
@@ -863,6 +981,8 @@ for flag,step in pairs({EventAutoOpenZone=openZoneStep,EventAutoCraftPotion=craf
 end
 function features.Stop()
     stopped=true
+    local env=getgenv()
+    if env.DuyDuyEventAutoRollOwner==features then env.DuyDuyEventAutoRollOwner=nil end
     clearChestTarget()
     -- Để request native đang chờ hoàn tất và nhả khóa của game; không cancel giữa Invoke.
     for flag in pairs(jobs) do enabled[flag]=false end
