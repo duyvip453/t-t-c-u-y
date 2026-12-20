@@ -197,6 +197,10 @@ end
 local rollControl,boostRollActive,boostRollRestore
 function features.SetRollControl(setter) rollControl=setter;boostRollActive=nil end
 function features.SyncBoostRoll(active)
+    if not enabled.EventTopRoll then
+        boostRollActive,boostRollRestore=nil,nil
+        return
+    end
     active=active==true
     if boostRollActive==active then return end
     local previous=boostRollActive
@@ -208,6 +212,22 @@ function features.SyncBoostRoll(active)
     end
     if not active then boostRollRestore=nil end
     boostRollActive=active
+end
+features.EventTopRoll={default=true,duy=function(on)
+    on=on==true
+    if enabled.EventTopRoll==on then return end
+    enabled.EventTopRoll=on
+    -- Disabling this policy never writes Auto Roll, even during a boost.
+    boostRollActive,boostRollRestore=nil,nil
+    if on then features.SyncBoostRoll(speedZoneActive())end
+end}
+function features.GetRollPolicyState()
+    return {active=boostRollActive,restore=boostRollRestore}
+end
+function features.RestoreRollPolicyState(state)
+    if enabled.EventTopRoll and type(state)=="table"then
+        boostRollActive,boostRollRestore=state.active,state.restore
+    end
 end
 function features.SetPriorityReader(reader)
     assert(type(reader)=="function","Priority reader must be a function")
