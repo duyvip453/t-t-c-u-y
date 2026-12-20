@@ -1722,7 +1722,8 @@ local function stationDependencies()
     stationApi={a=a,stations=use(lib.Util.ChristmasRngStations),world=use(lib.Types.ChristmasRng.World),
         elf=use(lib.Util.ChristmasRngElf),damage=use(lib.Modules.RngInstanceDamage),
         terms=use(lib.Util.ChristmasRngTerms),boards=use(lib.Client.LeaderboardCmds),
-        contests=use(lib.Directory.LeaderboardContests)}
+        contests=use(lib.Directory.LeaderboardContests),boardConfig=use(lib.Util.ChristmasRngBoard),
+        part=use(lib.Util.ChristmasRngPart)}
     return stationApi
 end
 local function opened(a,zone) return zone==1 or a.zoneCmds.IsUnlocked(zone)==true end
@@ -1914,6 +1915,18 @@ local function elfStep()
     end
     return 3
 end
+-- [RNG-BOARD-RANKS] LeaderboardCmds is keyed by board ID, never datastore keys.
+local function eventBoardIds(config,part)
+    if part.Current()==2 then return config.ROLLS2_ID,config.BOARD2_ID end
+    return config.ROLLS_BOARD_ID,config.BOARD_ID
+end
+local function leaderboardRank(data)
+    local playerData=data and data.LocalPlayer
+    local value=playerData and tonumber(playerData.GlobalRank)
+    if value and value>0 and value<math.huge and value%1==0 then return value end
+    if value==0 then return nil,"Not ranked"end
+    return nil,"Waiting for leaderboard"
+end
 local nextBoardRefresh=0
 local boardRefreshing=false
 function stats.ReadEvent()
@@ -1945,26 +1958,18 @@ function stats.ReadEvent()
     out.points=data.ChristmasRng and data.ChristmasRng.Points
     local terms=s.terms.Terms(a.base.player)
     out.luck=terms and terms.Luck
-    local rollBoard=s.contests.ChristmasRNGRolls.Leaderboard
-    local luckBoard=s.contests.ChristmasRngPoints.Leaderboard
-    local function rank(id)
-        local data=s.boards.Get(id)
-        local playerData=data and data.LocalPlayer
-        local value=playerData and tonumber(playerData.GlobalRank)
-        return value and value>0 and value or nil
-    end
-    out.rollRank=rank(rollBoard)
-    out.luckRank=rank(luckBoard)
+    local rollBoard,luckBoard=eventBoardIds(s.boardConfig,s.part)
+    out.rollBoardId,out.luckBoardId=rollBoard,luckBoard
+    out.rollRank,out.rollRankStatus=leaderboardRank(rollBoard and s.boards.Get(rollBoard))
+    out.luckRank,out.luckRankStatus=leaderboardRank(luckBoard and s.boards.Get(luckBoard))
     if not boardRefreshing and clock()>=nextBoardRefresh then
         nextBoardRefresh=clock()+60
         boardRefreshing=true
         task.defer(function()
-            pcall(function()
+            for _,id in ipairs({rollBoard,luckBoard})do
                 if stopped then return end
-                s.boards.RequestChunk(rollBoard,1)
-                if stopped then return end
-                s.boards.RequestChunk(luckBoard,1)
-            end)
+                pcall(s.boards.RequestChunk,id,1)
+            end
             boardRefreshing=false
         end)
     end
