@@ -180,8 +180,9 @@ local rollRuntime={attempts=0,accepted=0,rejected=0,completed=0}
 local rollFailureStreak=0
 local nativeRollOwned=false
 local approach,atMachine,nativeButton,nativeFunction,useInventoryDice,useSpeedDice,readBoostZone
+local maintenanceOwner
 local priorityReader
-local director={enabled=true,useHoverboard=true,zone=nil,fast=false,status="Idle",recoveries=0}
+local director={enabled=true,movementEnabled=true,useHoverboard=true,zone=nil,fast=false,status="Idle",recoveries=0}
 features.ZoneDirector=director
 local navigation -- Created lazily, so loading this module never starts a worker.
 local function speedZoneActive()
@@ -486,6 +487,8 @@ features.EventAutoUpgrade={default=false,duy=function(on)setEventToggle("EventAu
 
 -- [RNG-AUTOMATION] Configuration is applied before toggles through the UI registry.
 local automation={craftPotions={},usePotions={},useDice={},diceTable={}}
+local maintenance={pending={},signatures={},nextScan=0}
+features.Maintenance=maintenance
 local automationApi
 local function diceId(name)
     local normalized=name:gsub(string.char(194,160)," "):gsub("%s+"," "):match("^%s*(.-)%s*$"):lower()
@@ -526,6 +529,10 @@ function features.ConfigureAutomation(value)
             local copy=table.clone(rule)
             if copy.amount==nil then copy.amount=copy.amout end
             copy.amout=nil
+            if key=="diceTable"and type(copy.amount)=="string"then
+                assert(copy.amount:lower():match("^%s*max%s*$"),"amount must be an integer or max")
+                copy.amount=0
+            end
             if key=="craftPotions" or key=="usePotions" then
                 local name,roman=copy.id:match("^(.-)%s+(I+)$")
                 if name then
@@ -559,6 +566,7 @@ function features.ConfigureAutomation(value)
         end
     end
     automation=clean
+    maintenance.pending={};maintenance.signatures={};maintenance.nextScan=0;maintenance.owner=nil
 end
 local function automationDependencies()
     if automationApi then return automationApi end
@@ -610,11 +618,60 @@ local function potionAllowed(a,rule)
     return false
 end
 local function machineBoostZone(a)
-    -- Machine trips only run in gaps with no available boosted zone, even if
-    -- automatic travel is disabled or the director has not refreshed yet.
-    for zone=2,5 do
+    -- Only speed and coin outrank the requested machine work.
+    for zone=2,3 do
         if a.zoneCmds.IsUnlocked(zone)and a.weather.Active(zone)then return zone end
     end
+end
+-- [RNG-MACHINE-PRIORITY] One machine owns movement until its work is drained.
+local machineFlags={craftPotion="EventAutoCraftPotion",diceTable="EventAutoDiceTable"}
+local function machineSignature(a,owner)
+    local parts={}
+    if owner=="diceTable"then
+        for _,rule in ipairs(automation.diceTable)do
+            if rule.enabled~=false then
+                parts[#parts+1]=rule.id..":"..tostring(a.diceTypes.RecipeReady(rule.id))
+                for _,ingredient in ipairs(a.diceTypes.Recipes[rule.id]or{})do
+                    parts[#parts+1]=tostring(amount(a,ingredient))
+                end
+            end
+        end
+    else
+        local definition=a.directory.HalloweenCraftingMachines.ChristmasRngPotions
+        for _,rule in ipairs(automation.craftPotions)do
+            if rule.enabled~=false then
+                for _,recipe in ipairs(definition.Recipes)do
+                    if recipe.Result:GetId()=="ChristmasRng "..rule.id.." Potion"and recipe.Result:GetTier()==rule.tier then
+                        parts[#parts+1]=tostring(definition.HasUpgrade(nil,recipe.RequiredUpgradeId))
+                        for _,ingredient in ipairs(recipe.Ingredients)do parts[#parts+1]=tostring(amount(a,ingredient.Item))end
+                    end
+                end
+            end
+        end
+    end
+    return table.concat(parts,":")
+end
+maintenanceOwner=function(a)
+    if clock()>=maintenance.nextScan then
+        maintenance.nextScan=clock()+2
+        for _,owner in ipairs({"craftPotion","diceTable"})do
+            local rules=owner=="craftPotion"and automation.craftPotions or automation.diceTable
+            if enabled[machineFlags[owner]]and #rules>0 then
+                local signature=machineSignature(a,owner)
+                if maintenance.signatures[owner]~=signature then maintenance.pending[owner]=true end
+                maintenance.signatures[owner]=signature
+            else maintenance.pending[owner]=nil;maintenance.signatures[owner]=nil end
+        end
+    end
+    local owner=maintenance.owner
+    if owner and maintenance.pending[owner]and enabled[machineFlags[owner]]then return owner end
+    maintenance.owner=maintenance.pending.craftPotion and "craftPotion"or maintenance.pending.diceTable and "diceTable"or nil
+    return maintenance.owner
+end
+local function finishMachineWork(a,owner)
+    maintenance.pending[owner]=nil
+    maintenance.signatures[owner]=machineSignature(a,owner)
+    if maintenance.owner==owner then maintenance.owner=nil end
 end
 local function openZoneStep()
     local a=automationDependencies()
@@ -687,6 +744,7 @@ local diceRuleCursor=1
 local function diceTableStep()
     local a=automationDependencies()
     if not inEvent(a) then return 2 end
+    if director.movementEnabled==false then return 0.5 end
     local boost=machineBoostZone(a)
     if boost then features.EventAutoDiceTable.status="Waiting: boost zone "..boost;return 0.5 end
     features.EventAutoDiceTable.status=#automation.diceTable==0 and "No dice recipes configured"or "Checking recipes"
@@ -710,13 +768,15 @@ local function diceTableStep()
             end
             if n>=1 then
                 if not atMachine("ChristmasRngDiceTable","diceTable")then return 0.5 end
-                if machineBoostZone(a)then return 0.5 end
+                if machineBoostZone(a)or director.movementEnabled==false then return 0.5 end
                 require(game:GetService("ReplicatedStorage").Library.Client.ChristmasRngCmds.DiceTable).Craft(rule.id,n)
                 diceRuleCursor=ruleIndex%#automation.diceTable+1
                 return 2
             end
         end
     end
+    finishMachineWork(a,"diceTable")
+    features.EventAutoDiceTable.status="Done; no more craftable dice"
     return 2
 end
 local craftRuleCursor=1
@@ -742,6 +802,7 @@ end
 local function craftPotionStep()
     local a=automationDependencies()
     if not inEvent(a) then return 2 end
+    if director.movementEnabled==false then return 0.5 end
     local boost=machineBoostZone(a)
     if boost then features.EventAutoCraftPotion.status="Waiting: boost zone "..boost;return 0.5 end
     features.EventAutoCraftPotion.status=#automation.craftPotions==0 and "No potion recipes configured"or "Checking recipes"
@@ -757,17 +818,19 @@ local function craftPotionStep()
         return 3
     end
     local queue=a.network.Invoke("HalloweenCraftingMachine_GetQueue")
-    if not enabled.EventAutoCraftPotion or not inEvent(a) or machineBoostZone(a) then return 2 end
+    if not enabled.EventAutoCraftPotion or not inEvent(a) or machineBoostZone(a)or director.movementEnabled==false then return 2 end
     if type(queue)~="table" then return 3 end
+    local queuedWork=false
     for _,entry in ipairs(queue) do
         if entry.MachineId==definition._id then
+            queuedWork=true
             local recipe=definition.Recipes[entry.RecipeIndex]
             local seconds=recipe and native.duration(definition,recipe)
             if seconds and type(entry.CreationTime)=="number"
                 and workspace:GetServerTimeNow()>=entry.CreationTime+seconds then
                 nativeButton(gui,function(button)return button:GetAttribute("RecipeButton")==true and button.Name==tostring(entry.RecipeIndex)end)
                 task.wait(0.15)
-                if not machineBoostZone(a) and enabled.EventAutoCraftPotion then nativeButton(gui,function(button)return button.Name=="OkOne"end)end
+                if not machineBoostZone(a) and director.movementEnabled~=false and enabled.EventAutoCraftPotion then nativeButton(gui,function(button)return button.Name=="OkOne"end)end
                 return 2
             end
         end
@@ -792,7 +855,7 @@ local function craftPotionStep()
                         if n>=1 then
                             nativeButton(gui,function(button)return button:GetAttribute("RecipeButton")==true and button.Name==tostring(index)end)
                             task.wait(0.15)
-                            if not machineBoostZone(a) and enabled.EventAutoCraftPotion then nativeButton(gui,function(button)return button.Name=="OkOne"end)end
+                            if not machineBoostZone(a) and director.movementEnabled~=false and enabled.EventAutoCraftPotion then nativeButton(gui,function(button)return button.Name=="OkOne"end)end
                             craftRuleCursor=ruleIndex%#automation.craftPotions+1
                             return 2
                         end
@@ -801,6 +864,9 @@ local function craftPotionStep()
             end
         end
     end
+    if queuedWork then features.EventAutoCraftPotion.status="Waiting for queued potions";return 1 end
+    finishMachineWork(a,"craftPotion")
+    features.EventAutoCraftPotion.status="Done; potion queue empty"
     return 2
 end
 -- [RNG-WALK] One owner for walking, native zone transport, and recovery.
@@ -897,11 +963,14 @@ local function createNavigation(a)
     end
     local ranks={[2]=3,[3]=2,[4]=1,[5]=1}
     function nav.selectZone()
+        if director.movementEnabled==false then return nil end
+        local work=maintenanceOwner and maintenanceOwner(a)
         local selected=director.zone
         local best=selected and a.zoneCmds.IsUnlocked(selected) and weather.Active(selected) and selected or nil
+        if best and best>=4 and work then best=nil end
         if director.enabled then
             for z=2,5 do
-                if a.zoneCmds.IsUnlocked(z) and weather.Active(z) and (not best or ranks[z]>ranks[best]) then best=z end
+                if (z<4 or not work)and a.zoneCmds.IsUnlocked(z) and weather.Active(z) and (not best or ranks[z]>ranks[best]) then best=z end
             end
         else best=nil end
         return best
@@ -937,7 +1006,7 @@ local function createNavigation(a)
         return true
     end
     local function valid(epoch)
-        return not stopped and nav.epoch==epoch and inEvent(a)
+        return not stopped and director.movementEnabled~=false and nav.epoch==epoch and inEvent(a)
     end
     local function stopWalking()
         local _,root,hum=body()
@@ -1226,6 +1295,7 @@ local function createNavigation(a)
         return distance(root.Position,request.position)<=request.radius
     end
     function nav.request(position,owner,radius,zone)
+        if director.movementEnabled==false then return false end
         local instance=a.base.instance.Get()
         local _,root=body()
         if not instance or not root then return false end
@@ -1247,6 +1317,7 @@ local function createNavigation(a)
         nav.worker=task.defer(function()
             while not stopped do
                 local ok,problem=pcall(function()
+                    if director.movementEnabled==false then director.status="Auto Move off";return end
                     if not inEvent(a) then director.fast=false;director.boosting=false;return end
                     local selected=nav.selectZone()
                     if selected~=director.zone then
@@ -1387,6 +1458,16 @@ local function getNavigation(a)
     navigation.start()
     return navigation
 end
+features.EventAutoMove={default=true,duy=function(on)
+    director.movementEnabled=on==true
+    local nav=getNavigation(automationDependencies())
+    nav.requests={};nav.leaseUntil=nil;nav.recoveryNeeded=false
+    nav.cancel()
+    if not on then
+        director.zone=nil;director.fast=false;director.boosting=false
+        director.status="Auto Move off"
+    end
+end}
 function director.SetEnabled(on)
     director.enabled=on==true
     getNavigation(automationDependencies())
@@ -1398,7 +1479,7 @@ end
 local nextMachineOpen={}
 atMachine=function(name,owner)
     local a=automationDependencies()
-    if machineBoostZone(a)then return false end
+    if director.movementEnabled==false or machineBoostZone(a)then return false end
     local instance=a.base.instance.Get()
     local machine
     for _,candidate in ipairs(a.machines.GetAll(name))do
@@ -1888,6 +1969,7 @@ for flag,step in pairs({EventAutoOpenZone=openZoneStep,EventAutoCraftPotion=craf
     EventAutoBuyDice=buyDiceStep,EventAutoBreakChest=chestStep,EventAutoStation=stationStep,
     EventAutoCollectStationLoot=collectStationStep,EventAutoElfToday=elfStep}) do
     features[flag]={default=false,duy=function(on)
+        if flag=="EventAutoCraftPotion"or flag=="EventAutoDiceTable"then maintenance.nextScan=0 end
         if not on and navigation then
             local owner=({EventAutoOpenZone="openZone",EventAutoCraftPotion="craftPotion",EventAutoDiceTable="diceTable",
                 EventAutoBuyDice="merchant",EventAutoBreakChest="chest",EventAutoStation="station",
@@ -1905,8 +1987,23 @@ for flag,step in pairs({EventAutoOpenZone=openZoneStep,EventAutoCraftPotion=craf
             lootZone=2
         end
         setEventToggle(flag,on,function()
-            local boost=machineBoostZone(automationDependencies())
-            if boost and flag~="EventAutoUsePotion" and flag~="EventAutoUseDice"
+            local a=automationDependencies()
+            local work=maintenanceOwner(a)
+            local consumable=flag=="EventAutoUsePotion"or flag=="EventAutoUseDice"
+            if not consumable and director.movementEnabled==false then
+                features[flag].status="Waiting: Auto Move off";return 0.5
+            end
+            local ownWork=flag=="EventAutoCraftPotion"and "craftPotion"or flag=="EventAutoDiceTable"and "diceTable"or nil
+            if ownWork and work~=ownWork then
+                features[flag].status=work and "Waiting: "..work or "Done; waiting for new ingredients"
+                return 1
+            end
+            local boost=machineBoostZone(a)
+            if not consumable and work and flag~=machineFlags[work]then
+                features[flag].status="Waiting: "..work;return 0.5
+            end
+            boost=boost or director.zone
+            if boost and not consumable
                 and flag~="EventAutoBreakChest" and flag~="EventAutoCollectStationLoot"
                 and not(flag=="EventAutoStation"and stationSelection) then
                 features[flag].status="Waiting: boost zone "..boost
