@@ -581,6 +581,7 @@ local function automationDependencies()
         currency=use(lib.Client.CurrencyCmds),zones=use(lib.Util.ChristmasRngZones),
         weather=use(lib.Util.ChristmasRngWeather),
         zoneCmds=use(lib.Client.InstanceZoneCmds),machines=use(lib.Client.MachineCmds),
+        teleportMap=use(lib.Client.TeleportMapCmds),instanceTypes=use(lib.Types.Instancing),variables=use(lib.Variables),
         directory=use(lib.Directory),items=use(lib.Items),inventory=use(lib.Client.InventoryCmds),
         consumables=use(lib.Client.ConsumableCmds),effects=use(lib.Client.EffectCmds),buffs=use(lib.Client.BuffCmds),
         dice=use(lib.Client.LuckyDiceCmds),diceTypes=use(lib.Types.LuckyDice),
@@ -877,6 +878,23 @@ local function craftPotionStep()
 end
 -- [RNG-WALK] One owner for walking, native zone transport, and recovery.
 -- Routes are cached per live model. Random offsets never replace the safe route.
+-- [RNG-NATIVE-ZONE-TELEPORT] Same API and key used by the game's Teleport Map button.
+local function nativeZoneTeleport(a,zone)
+    if not a.zoneCmds.IsUnlocked(zone)then return false,"Zone locked"end
+    if not a.teleportMap.UnlockedTeleport()then return false,"Unlock native Teleport first"end
+    local key=a.instanceTypes.MakeZoneKey(zone)
+    local allowed,reason=a.teleportMap.CanTeleportTo(key)
+    if not allowed then return false,reason or "Native teleport unavailable",key end
+    local accepted=a.teleportMap.TeleportZones(key)
+    if accepted==true then return true,nil,key end
+    return false,"Native teleport request was not accepted",key
+end
+local function onStationPad(pad,position,margin)
+    local p=pad.CFrame:PointToObjectSpace(position)
+    margin=margin or 0
+    return math.abs(p.X)<=pad.Size.X/2+2.5-margin
+        and math.abs(p.Z)<=pad.Size.Z/2+2.5-margin and math.abs(p.Y)<=7
+end
 local function createNavigation(a)
     local lib=game:GetService("ReplicatedStorage").Library
     local world=a.chestWorld
@@ -915,11 +933,6 @@ local function createNavigation(a)
     end
     local function flat(v)return Vector3.new(v.X,0,v.Z)end
     local function distance(p,q)return (flat(p-q)).Magnitude end
-    function nav.portalApproach(portal,hub)
-        local normal=portal.CFrame.LookVector
-        if normal:Dot(flat(hub.Position-portal.Position))<0 then normal=normal*-1 end
-        return portal.Position+normal*4,normal
-    end
     function nav.presentGoal(field,present)
         local p=field.CFrame:PointToObjectSpace(present.Position)
         local x=math.max(0,field.Size.X/2-6)
@@ -1112,84 +1125,52 @@ local function createNavigation(a)
     end
     local function transport(zone,epoch)
         local instance=a.base.instance.Get()
-        if not instance or not valid(epoch) then return false end
+        if not instance or not valid(epoch)then return false end
         local model=instance.model
         local _,root=body()
         if not root then return false end
         local current=currentZone(model,root.Position)
         if current==zone then return true end
-        if zone>1 and not a.zoneCmds.IsUnlocked(zone) then director.status="Zone locked";return false end
-        local target=(current~=1 and 1) or zone
-        local portal
-        if current==0 then portal=world.YardTeleport(model,world.YARD_RETURN_PAD) or world.YardTeleport(model,"Entrance")
-        elseif target==0 then portal=world.YardTeleport(model,world.YARD_HUB_PAD) or world.YardTeleport(model,"Entrance")
-        elseif target==1 then portal=world.PortalPart(world.Return(model,current))
-        else portal=world.PortalPart(world.Portal(model,target))end
-        if target==1 and current>1 and not world.Return(model,current)then
-            local center=world.ZoneTeleport(model,1)
-            if not center or not walk({position=center.Position,owner="Hub road",radius=5,zone=current},epoch,true)then return false end
-            return zone==1 or transport(zone,epoch)
-        end
-        if not portal then director.transportError="Native portal is not present";return false end
-        local nativeTouch
-        for _,connection in ipairs(getconnections(portal.Touched))do
-            local callback=connection.Function
-            if callback and debug.info(callback,"s"):find("ChristmasRngCmds.Zones",1,true)then
-                nativeTouch=callback;break
+        -- Present's Yard has no entry in instanceZones/Teleport Map. Use the
+        -- native Hub teleport when necessary, then its real walk-through road.
+        if zone==0 or current==0 and zone==1 then
+            if current>1 then
+                if not transport(1,epoch)then return false end
+                _,root=body()
+                if not root then return false end
+                current=currentZone(model,root.Position)
             end
+            local landing=world.YardTeleport(model,zone==0 and world.YARD_ARRIVE or world.YARD_HUB_ARRIVE)
+            if not landing then director.transportError="Yard entrance is not present";return false end
+            return walk({position=landing.Position,owner="Yard entrance",radius=4,zone=current},epoch,true)
         end
-        if target>1 and not portal.CanTouch and not nativeTouch then
-            -- Only fall back to the road when neither physical touch nor the
-            -- game's existing portal handler is available.
-            local landing=world.ZoneTeleport(model,target)
-            if not landing or not walk({position=landing.Position,owner="Zone road:"..target,radius=5,zone=current},epoch,true)then return false end
-            local _,arrivedRoot=body()
-            return arrivedRoot~=nil and currentZone(model,arrivedRoot.Position)==target
-        end
-        local portalGoal=portal.Position
-        local hubNormal
-        if current==1 and target>1 then
-            local hub=world.Ground(model,1)
-            if hub then portalGoal,hubNormal=nav.portalApproach(portal,hub)end
-        end
-        if distance(root.Position,portalGoal)>(hubNormal and 2 or 8)then
-            if not walk({position=portalGoal,owner="portal:"..current..":"..target,radius=hubNormal and 2 or 3,zone=current},epoch)then return false end
-            if not valid(epoch)then return false end
-            _,root=body()
-            if not root then return false end
-            local actual=currentZone(model,root.Position)
-            if actual~=current then return actual==zone or transport(zone,epoch)end
-        end
-        if hubNormal and (root.Position-portal.Position):Dot(hubNormal)<=0 then
-            director.transportError="Approaching portal from hub side";return false
-        end
-        -- This build has a walk-through Yard entrance instead of Yard pads.
-        if current==0 or target==0 then
-            local landing=world.YardTeleport(model,target==0 and world.YARD_ARRIVE or world.YARD_HUB_ARRIVE)
-            return landing and walk({position=landing.Position,owner="Yard entrance",radius=4,zone=current},epoch,true)or false
+        if a.variables.IsUsingCannon or a.base.player:GetAttribute("UsingCannon")then
+            director.status="Waiting for native cannon teleport";return false
         end
         if clock()<(nav.transportAt or 0)then return false end
-        nav.transportAt=clock()+3
+        nav.transportAt=clock()+5
         stopWalking()
-        director.status="Using game portal to "..target
-        director.lastTransport={from=current,target=target,started=clock(),nativeHandler=nativeTouch~=nil}
-        -- Usually walking onto the trigger already activates it. If it did not,
-        -- call that trigger's existing client handler while standing beside it.
-        -- This retains the game's proximity/unlock/side/debounce checks.
-        if (root.Position-portal.Position).Magnitude<=10 and nativeTouch then nativeTouch(root)end
-        local deadline=clock()+5
+        director.status="Using game Teleport to zone "..zone
+        local ok,accepted,reason,key=pcall(nativeZoneTeleport,a,zone)
+        director.lastTransport={from=current,target=zone,started=clock(),method="TeleportMap",key=key,accepted=ok and accepted==true}
+        if not ok or not accepted then
+            director.transportError=not ok and tostring(accepted)or reason
+            return false
+        end
+        local deadline=clock()+25
         repeat
-            if not valid(epoch) then return false end
+            if not valid(epoch)then return false end
             _,root=body()
-            if root and currentZone(model,root.Position)==target then
-                nav.routes={}
-                director.transportError=nil
+            local cannon=a.variables.IsUsingCannon or a.base.player:GetAttribute("UsingCannon")==true
+            if cannon then director.lastTransport.animationObserved=true end
+            if root and currentZone(model,root.Position)==zone and not cannon then
+                nav.routes={};director.transportError=nil
                 director.lastTransport.confirmedAt=clock()
-                return target==zone or transport(zone,epoch)
+                return true
             end
             task.wait(0.1)
         until clock()>=deadline
-        director.transportError=director.transportError or "Native teleport was not confirmed"
+        director.transportError="Native teleport arrival was not confirmed"
         return false
     end
     local function route(model,root,goal,key,character)
@@ -1218,16 +1199,51 @@ local function createNavigation(a)
         nav.routes[key]={model=model,start=root.Position,goal=goal,points=points}
         return points
     end
+    function nav.boostGoal(model,zone,kind,origin)
+        local anchor=kind=="loot"and world.CollectPad(model,zone)or world.LuckChest(model,zone)
+        if not anchor then return nil end
+        local character,root,hum=body()
+        if not root or not hum then return nil end
+        -- MoveTo brakes about a stud before its goal. Aim well inside the
+        -- native collection box so braking cannot leave the player outside it.
+        local x=kind=="loot"and anchor.Size.X/2+0.5 or 12
+        local z=kind=="loot"and anchor.Size.Z/2+0.5 or 12
+        local params=RaycastParams.new()
+        params.FilterType=Enum.RaycastFilterType.Exclude
+        params.FilterDescendantsInstances={character};params.RespectCanCollide=true
+        local best,score
+        for _,offset in ipairs({Vector3.new(x,0,0),Vector3.new(-x,0,0),Vector3.new(0,0,z),
+            Vector3.new(0,0,-z),Vector3.new(x,0,z),Vector3.new(-x,0,z),
+            Vector3.new(x,0,-z),Vector3.new(-x,0,-z)})do
+            local point=anchor.CFrame:PointToWorldSpace(offset)
+            local hit=workspace:Raycast(point+Vector3.new(0,12,0),Vector3.new(0,-35,0),params)
+            if hit and hit.Normal.Y>=0.75 then
+                point=hit.Position+Vector3.new(0,hum.HipHeight+root.Size.Y/2,0)
+                if world.Inside(model,zone,point)and nav.boostSegmentSafe(model,zone,point,point)
+                    and(kind~="loot"or onStationPad(anchor,point,0.35))then
+                    local cost=distance(origin,point)+(clearSegment(origin,point,character)and 0 or 1000)
+                    if not score or cost<score then best,score=point,cost end
+                end
+            end
+        end
+        return best
+    end
     walk=function(request,epoch,acrossBoundary)
         local character,root,hum=body()
         local instance=a.base.instance.Get()
         if not root or not hum or not instance or root.Anchored then return false end
+        if a.variables.IsUsingCannon or a.base.player:GetAttribute("UsingCannon")==true then
+            director.status="Waiting for native cannon teleport";return false
+        end
         if not acrossBoundary and currentZone(instance.model,root.Position)~=request.zone then
             if not transport(request.zone,epoch) then return false end
             character,root,hum=body()
             if not root or not hum then return false end
         end
         local goal=request.position
+        local collectPad=(request.owner=="boostLoot"or request.owner=="stationLoot")
+            and world.CollectPad(instance.model,request.zone)
+        if collectPad and onStationPad(collectPad,root.Position,0.15)then return true end
         if distance(root.Position,goal)<=request.radius and math.abs(root.Position.Y-goal.Y)<9 then return true end
         local lockedZone=director.zone==request.zone and weather.Active(request.zone)
             and world.Inside(instance.model,request.zone,root.Position)and request.zone or nil
@@ -1299,9 +1315,10 @@ local function createNavigation(a)
                 local _,liveRoot,liveHum=body()
                 if liveRoot~=root or liveHum~=hum or hum.Health<=0 then return false end
                 if director.hoverboard and distance(root.Position,goal)<14 then boardFor(0)end
+                if collectPad and onStationPad(collectPad,root.Position,0.15)then return true end
                 if distance(root.Position,request.position)<=request.radius and math.abs(root.Position.Y-goal.Y)<9 then return true end
                 local speed=math.max(hum.WalkSpeed,flat(root.AssemblyLinearVelocity).Magnitude)
-                local threshold=index==#points and 1.8 or math.clamp(speed*0.1,1.8,4)
+                local threshold=index==#points and math.min(1.8,request.radius*0.7)or math.clamp(speed*0.1,1.8,4)
                 if distance(root.Position,point)<=threshold then break end
                 if distance(root.Position,anchor)>5.5 then
                     anchor=root.Position;progressAt=clock();stuckAfter=random:NextNumber(5,10)
@@ -1384,32 +1401,33 @@ local function createNavigation(a)
                         and distance(root.Position,request.position)<=16 then nav.recoveryNeeded=false end
                     if nav.recoveryNeeded then
                         local center=world.ZoneTeleport(instance.model,1)
-                        if center then request={owner="Hub recovery road",position=center.Position,radius=5,zone=zone,acrossBoundary=true}end
+                        if center then request={owner="Hub recovery",position=center.Position,radius=5,zone=1}end
                     elseif selected then
                         -- Every physical boost visit gets a station stop, even
                         -- when the optional five-minute loot toggle is off.
                         local mandatory=nav.needsVisitLoot(selected)
                         if mandatory then
                             local piece=world.CollectPad(instance.model,selected)
-                            if piece then request={owner="boostLoot",position=piece.Position,radius=2,zone=selected}
-                            elseif zone~=selected then
+                            if zone~=selected then
                                 local landing=world.ZoneTeleport(instance.model,selected)
                                 if landing then request={owner="boostArrival",position=landing.Position,radius=5,zone=selected}end
+                            elseif piece then
+                                local goal=nav.boostGoal(instance.model,selected,"loot",root.Position)
+                                if goal then request={owner="boostLoot",position=goal,radius=0.9,zone=selected}
+                                else director.status="Waiting for safe station approach";return end
                             else director.status="Waiting for station pad";return end
                         end
                         if not request then
-                            local piece
-                            if enabled.EventAutoCollectStationLoot and clock()-(nav.lootVisit[selected] or -300)>=300 then
-                                piece=world.CollectPad(instance.model,selected)
-                                if piece then request={owner="boostLoot",position=piece.Position,radius=2,zone=selected} end
-                            end
-                            if not request then
-                                if director.boosting then
-                                    stopWalking();director.status="Enjoying zone "..selected
-                                    return
+                            -- Hold one fixed spot beside this zone's chest for the
+                            -- rest of the visit, independent of chest respawns.
+                            local visit=nav.visit
+                            if visit and visit.zone==selected and visit.looted then
+                                if not visit.chestPosition then
+                                    visit.chestPosition=nav.boostGoal(instance.model,selected,"chest",root.Position)
                                 end
-                                piece=world.ZoneTeleport(instance.model,selected)
-                                if piece then request={owner="boostStand",position=piece.Position,radius=5,zone=selected} end
+                                if visit.chestPosition then
+                                    request={owner="boostChest",position=visit.chestPosition,radius=2,zone=selected}
+                                else director.status="Waiting for safe chest stand";return end
                             end
                         end
                     elseif director.enabled and not work and not leased and not request and clock()-nav.lastTask>2 then
@@ -1433,20 +1451,26 @@ local function createNavigation(a)
                         local arrived=walk(request,epoch,request.acrossBoundary)
                         stopWalking()
                         nav.activeOwner=nil
-                        if arrived and request.owner=="Hub recovery road"then nav.recoveryNeeded=false end
+                        if arrived and request.owner=="Hub recovery"then nav.recoveryNeeded=false end
                         if arrived and request.owner=="boostLoot" then
                             local _,liveRoot=body()
                             local visit=liveRoot and observeActualVisit(instance.model,currentZone(instance.model,liveRoot.Position))
                             if visit and visit.zone==selected then visit.attempts+=1 end
                             task.wait(0.35) -- Native collect-pad watcher ticks every 0.15s.
-                            if valid(epoch)and nav.visit==visit and visit and visit.zone==selected then
+                            local pad=world.CollectPad(instance.model,selected)
+                            if valid(epoch)and nav.visit==visit and visit and visit.zone==selected
+                                and liveRoot and pad and onStationPad(pad,liveRoot.Position)then
                                 visit.looted=true;visit.completedAt=clock()
                                 nav.lootVisit[selected]=clock()
                             end
                         end
+                        if arrived and request.owner=="boostChest"and nav.visit then
+                            nav.visit.chestArrivedAt=nav.visit.chestArrivedAt or clock()
+                        end
                         if arrived then
                             if request.owner=="Mega Present idle"then director.status="Idle at Mega Present"
-                            elseif selected then director.status="Enjoying zone "..selected
+                            elseif selected then director.status=request.owner=="boostChest"
+                                and "Holding at chest in zone "..selected or "Station visited; moving to chest"
                             else director.status="Arrived: "..request.owner end
                         end
                     end
@@ -1735,8 +1759,9 @@ local function chestStep()
         local position=target.position or target.model:GetPivot().Position
         local nav=getNavigation(a)
         if nav.needsVisitLoot(director.zone)then return 0.5 end
-        if enabled.EventAutoCollectStationLoot and clock()-(nav.lootVisit[director.zone] or -300)>=300 then return 0.5 end
-        if approach(a,position,"chest",18,director.zone) then tapChest(chestTargetUid,false) end
+        local visit=nav.visit
+        -- The director owns the chest stand; tapping never chases a replacement chest.
+        if visit and visit.chestArrivedAt then tapChest(chestTargetUid,false)end
         return 0.5
     end
     return 2
@@ -1892,15 +1917,7 @@ local function collectStationStep()
     local instance=a.base.instance.Get()
     if not instance then return 2 end
     if director.zone then
-        local nav=getNavigation(a)
-        local zone=director.zone
-        if nav.needsVisitLoot(zone)then return 0.5 end
-        if clock()-(nav.lootVisit[zone] or -300)<300 then return 1 end
-        local piece=s.world.CollectPad(instance.model,zone)
-        if piece and approach(a,piece.Position,"stationLoot",2,zone)then
-            -- Native station worker collects when the character stands on its pad.
-            nav.lootVisit[zone]=clock()
-        end
+        -- Entry loot belongs to the director. Never leave the chest for a timer.
         return 1
     end
     if clock()<nextStationLoot then return 1 end
