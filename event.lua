@@ -922,6 +922,11 @@ local function createNavigation(a)
     end
     local function flat(v)return Vector3.new(v.X,0,v.Z)end
     local function distance(p,q)return (flat(p-q)).Magnitude end
+    function nav.portalApproach(portal,hub)
+        local normal=portal.CFrame.LookVector
+        if normal:Dot(flat(hub.Position-portal.Position))<0 then normal=normal*-1 end
+        return portal.Position+normal*4,normal
+    end
     function nav.presentGoal(field,present)
         local p=field.CFrame:PointToObjectSpace(present.Position)
         local x=math.max(0,field.Size.X/2-6)
@@ -1147,13 +1152,22 @@ local function createNavigation(a)
             local _,arrivedRoot=body()
             return arrivedRoot~=nil and currentZone(model,arrivedRoot.Position)==target
         end
-        if distance(root.Position,portal.Position)>8 then
-            if not walk({position=portal.Position,owner="portal:"..current..":"..target,radius=3,zone=current},epoch)then return false end
+        local portalGoal=portal.Position
+        local hubNormal
+        if current==1 and target>1 then
+            local hub=world.Ground(model,1)
+            if hub then portalGoal,hubNormal=nav.portalApproach(portal,hub)end
+        end
+        if distance(root.Position,portalGoal)>(hubNormal and 2 or 8)then
+            if not walk({position=portalGoal,owner="portal:"..current..":"..target,radius=hubNormal and 2 or 3,zone=current},epoch)then return false end
             if not valid(epoch)then return false end
             _,root=body()
             if not root then return false end
             local actual=currentZone(model,root.Position)
             if actual~=current then return actual==zone or transport(zone,epoch)end
+        end
+        if hubNormal and (root.Position-portal.Position):Dot(hubNormal)<=0 then
+            director.transportError="Approaching portal from hub side";return false
         end
         -- This build has a walk-through Yard entrance instead of Yard pads.
         if current==0 or target==0 then
