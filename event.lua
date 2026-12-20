@@ -542,7 +542,7 @@ function features.ConfigureAutomation(value)
                 copy.id=copy.id:gsub("^RNG%s+","")
                 copy.id=({["Roll Potion"]="RollFaster",["Coins Potion"]="MoreCoins",
                     ["Rarity Potion"]="GoldRainbow",["Shiny Potion"]="Shiny"})[copy.id] or copy.id
-                if key=="craftPotions" then copy.amount=1 end
+                if key=="craftPotions" then copy.amount=0 end -- Native maximum batch, independent of legacy amount.
             else
                 copy.id=assert(diceId(copy.id),
                     ("%s[%d]: unknown dice %q. Use Lucky Dice / Lucky Dice II / Lucky Dice III / Mega Lucky Dice / Mega Lucky Dice II / Icey Dice")
@@ -790,8 +790,9 @@ local function nativeCraftHelpers(gui)
             if callback and debug.info(callback,"s"):find("ChristmasRngCmds.Crafting",1,true)then
                 local duration=nativeFunction(callback,"duration")
                 local ingredientAmount=nativeFunction(callback,"ingredientAmount")
-                if duration and ingredientAmount then
-                    craftUIHelpers={gui=gui,duration=duration,ingredientAmount=ingredientAmount}
+                local batchUnits=nativeFunction(callback,"batchUnits")
+                if duration and ingredientAmount and batchUnits then
+                    craftUIHelpers={gui=gui,duration=duration,ingredientAmount=ingredientAmount,batchUnits=batchUnits}
                     return craftUIHelpers
                 end
             end
@@ -847,15 +848,20 @@ local function craftPotionStep()
                         if entry.MachineId==definition._id and entry.RecipeIndex==index then queued=true end
                     end
                     if not queued then
-                        local n=1
+                        local n=native.batchUnits(definition,recipe)
                         for _,ingredient in ipairs(recipe.Ingredients) do
                             local cost=native.ingredientAmount(definition,ingredient,recipe.DisableUpgradesEffectPrice)
                             if cost>0 then n=math.min(n,math.floor(amount(a,ingredient.Item)/cost))end
                         end
                         if n>=1 then
-                            nativeButton(gui,function(button)return button:GetAttribute("RecipeButton")==true and button.Name==tostring(index)end)
+                            local selected=nativeButton(gui,function(button)return button:GetAttribute("RecipeButton")==true and button.Name==tostring(index)end)
+                            if not selected then features.EventAutoCraftPotion.status="Waiting for potion recipe button";return 0.5 end
                             task.wait(0.15)
-                            if not machineBoostZone(a) and director.movementEnabled~=false and enabled.EventAutoCraftPotion then nativeButton(gui,function(button)return button.Name=="OkOne"end)end
+                            if not machineBoostZone(a) and director.movementEnabled~=false and enabled.EventAutoCraftPotion then
+                                local buttonName=native.batchUnits(definition,recipe)>1 and "OkMax"or "OkOne"
+                                local submitted=nativeButton(gui,function(button)return button.Name==buttonName end)
+                                features.EventAutoCraftPotion.status=submitted and "Submitted native maximum batch"or "Waiting for "..buttonName
+                            end
                             craftRuleCursor=ruleIndex%#automation.craftPotions+1
                             return 2
                         end
