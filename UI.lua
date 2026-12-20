@@ -1025,6 +1025,7 @@ createRulesInput("EventUseDiceRules","Use dice rules (JSON)","useDice")
 createRulesInput("EventDiceTableRules","Dice table rules (JSON)","diceTable")
 -- EVENT MỚI: thêm {id="Flag", name="Caption"} và feature tương ứng trong event.lua.
 local eventControls = {
+    {id="EventAutoMove",name="Auto Move"},
     {id="EventAutoRoll",name="Auto Roll"},
     {id="EventAutoUpgrade",name="Auto Upgrade"},
     {id="EventAutoOpenZone",name="Auto Open Zone"},
