@@ -1976,6 +1976,23 @@ local function leaderboardRank(data)
 end
 local nextBoardRefresh=0
 local boardRefreshing=false
+-- Native weather schedule: active time remaining, otherwise time to next turn.
+local function readBoostTimers(weather,now)
+    local rows={}
+    for zone=2,5 do
+        local name,ends=weather.Active(zone,now)
+        local seconds=name and math.max(0,ends-now)or weather.NextIn(zone,now)
+        rows[#rows+1]={zone=zone,active=name~=nil,seconds=seconds,
+            text=seconds~=nil and weather.Clock(seconds)or "--:--"}
+    end
+    return rows
+end
+function stats.ReadBoostTimers()
+    if stopped then return nil end
+    local a=automationDependencies()
+    if not inEvent(a)then return {}end
+    return readBoostTimers(a.weather,workspace:GetServerTimeNow())
+end
 function stats.ReadEvent()
     if stopped then return nil end
     local s=stationDependencies()
