@@ -1056,6 +1056,7 @@ createRulesInput("EventDiceTableRules","Dice table rules (JSON)","diceTable")
 local eventControls = {
     {id="EventAutoMove",name="Auto Move"},
     {id="EventAutoRoll",name="Auto Roll"},
+    {id="EventTopRoll",name="Top Roll"},
     {id="EventAutoUpgrade",name="Auto Upgrade"},
     {id="EventAutoOpenZone",name="Auto Open Zone"},
     {id="EventAutoCraftPotion",name="Auto Craft Potion"},
