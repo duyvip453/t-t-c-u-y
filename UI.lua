@@ -621,7 +621,7 @@ scroll.Parent = panel
 -- [UI-10] INFORMATION — chỉ dựng nhãn; dữ liệu/tính toán nằm ở ST-INFO1/2.
 local informationLabels={}
 local informationBoxes={}
-local rowCounts={8,8}
+local rowCounts={10,8}
 for index=1,2 do
     local box = group(scroll,"Information"..index,(index-1)*352,0,336,0)
     box.AutomaticSize=Enum.AutomaticSize.Y
@@ -743,17 +743,41 @@ local function renderInfo1(data)
     local left=informationLabels[1]
     setText(left[1],"Diamonds: "..formatNumber(data.diamonds)..growthText(data.diamondRate))
     setText(left[2],"Pet slots: "..formatNumber(data.equipped).." / "..formatNumber(data.petSlots))
-    setText(left[3],"Egg slots: "..formatNumber(data.eggSlots))
     local seconds=math.floor(data.elapsed or 0)
-    setText(left[4],("Uptime: %02d:%02d:%02d"):format(math.floor(seconds/3600),math.floor(seconds/60)%60,seconds%60))
+    setText(left[3],("Uptime: %02d:%02d:%02d"):format(math.floor(seconds/3600),math.floor(seconds/60)%60,seconds%60))
 end
 -- [UI-STATS-INFO2] — tổng pet hiếm và tốc độ mở trứng.
 local function renderInfo2(data)
     local left=informationLabels[1]
     for index,kind in ipairs({"Huge","Titanic","Gargantuan"}) do
-        setText(left[index+4],kind..": "..string.format("%.0f",data.counts[kind] or 0)..growthText(data.rates[kind]))
+        setText(left[index+3],kind..": "..string.format("%.0f",data.counts[kind] or 0)..growthText(data.rates[kind]))
     end
-    setText(left[8],"Eggs/h: "..(data.eggRate~=nil and formatNumber(data.eggRate) or "Wait..."))
+end
+-- [UI-BOOST-TIMERS] Static rich-text colors; no animation/render-frame worker.
+local boostStyles={
+    {"SP Roll",{"#338BE8"}},
+    {"x3 Coin",{"#9A632F"}},
+    {"Gold RB",{"#DE5555","#D98C32","#B79D20","#51A65F","#348FCC","#7862CD","#B45DAA"}},
+    {"Shiny",{"#929CA8"}},
+}
+local function boostColorText(value,colors)
+    if #colors==1 then return '<font color="'..colors[1]..'">'..value..'</font>'end
+    local pieces={}
+    for i=1,#value do
+        pieces[i]='<font color="'..colors[(i-1)%#colors+1]..'">'..value:sub(i,i)..'</font>'
+    end
+    return table.concat(pieces)
+end
+local function boostTimerLine(style,row)
+    local title=boostColorText(style[1],style[2])
+    local time=row and row.text or "--:--"
+    if row and row.active then time=boostColorText(time,style[2])end
+    return title..": "..time
+end
+local function renderBoostTimers(rows)
+    for index,style in ipairs(boostStyles)do
+        setText(informationLabels[1][index+6],boostTimerLine(style,rows[index]))
+    end
 end
 local function renderEvent(data)
     local right=informationLabels[2]
@@ -866,17 +890,22 @@ local function refreshStatistics()
     updateStatistic("Inventory",statistics.ReadInventory,renderInventory)
     updateStatistic("Info2",statistics.ReadInfo2,renderInfo2)
     updateStatistic("Event",statistics.ReadEvent,renderEvent)
+    updateStatistic("Boost",statistics.ReadBoostTimers,renderBoostTimers)
 end
 local function startStatistics()
     if statsJob then return end
     local statistics=features.Statistics
     statsJob=task.defer(function()
         local now=os.clock()
-        local nextInfo,nextInventory=now+2,now+5
+        local nextInfo,nextInventory,nextBoost=now+2,now+5,now+1
         while not controller.stopped do
             local visible=panel.Visible
             local now=os.clock()
             if gui.Enabled then
+                if now>=nextBoost then
+                    nextBoost=now+(visible and 1 or 10)
+                    updateStatistic("Boost",statistics.ReadBoostTimers,renderBoostTimers)
+                end
                 if now>=nextInfo then
                     nextInfo=now+(visible and 2 or 10)
                     updateStatistic("Info1",statistics.ReadInfo1,renderInfo1)
