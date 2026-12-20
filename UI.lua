@@ -950,6 +950,10 @@ local function createRulesInput(id,caption,key)
 
 end
 local function registerBackground(id,feature)
+ if id=="AutoPeppermintSpeed"then
+  createToggle(id,"Auto Boost Zones")
+  return
+ end
  local control={value=false}
  function control:Set(value) assert(type(value)=="boolean");self.value=value end
  registry:Register(id,"toggle",control,function(on) feature.duy(on,features) end,
