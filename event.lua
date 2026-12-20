@@ -824,62 +824,55 @@ local function craftPotionStep()
     local queue=a.network.Invoke("HalloweenCraftingMachine_GetQueue")
     if not enabled.EventAutoCraftPotion or not inEvent(a) or machineBoostZone(a)or director.movementEnabled==false then return 2 end
     if type(queue)~="table" then return 3 end
-    local queuedWork=false
-    for _,entry in ipairs(queue) do
-        if entry.MachineId==definition._id then
-            queuedWork=true
-            maintenance.potionSeen[entry.RecipeIndex]=true
-            local recipe=definition.Recipes[entry.RecipeIndex]
-            local seconds=recipe and native.duration(definition,recipe)
-            if seconds and type(entry.CreationTime)=="number"
-                and workspace:GetServerTimeNow()>=entry.CreationTime+seconds then
-                local selected=nativeButton(gui,function(button)return button:GetAttribute("RecipeButton")==true and button.Name==tostring(entry.RecipeIndex)end)
-                if not selected then features.EventAutoCraftPotion.status="Waiting for potion claim button";return 0.5 end
-                task.wait(0.15)
-                if not machineBoostZone(a) and director.movementEnabled~=false and enabled.EventAutoCraftPotion then nativeButton(gui,function(button)return button.Name=="OkOne"end)end
-                return 2
-            end
-        end
+    local queued={}
+    for _,entry in ipairs(queue)do
+        if entry.MachineId==definition._id and entry.RecipeIndex~=nil then queued[entry.RecipeIndex]=entry end
     end
-    if queuedWork then features.EventAutoCraftPotion.status="Waiting for queued potions";return 1 end
     for ruleIndex=craftRuleCursor,#automation.craftPotions do
         local rule=automation.craftPotions[ruleIndex]
         if rule.enabled~=false then
-            for index,recipe in ipairs(definition.Recipes) do
-                if recipe.Result:GetId()==potion(a,rule):GetId() and recipe.Result:GetTier()==rule.tier
-                    and not maintenance.potionSeen[index] and definition.HasUpgrade(nil,recipe.RequiredUpgradeId) then
-                    local queued=false
-                    for _,entry in ipairs(queue) do
-                        if entry.MachineId==definition._id and entry.RecipeIndex==index then queued=true end
-                    end
-                    if not queued then
+            for index,recipe in ipairs(definition.Recipes)do
+                if recipe.Result:GetId()==potion(a,rule):GetId()and recipe.Result:GetTier()==rule.tier
+                    and not maintenance.potionSeen[index]then
+                    local entry=queued[index]
+                    local buttonName
+                    if entry then
+                        local seconds=native.duration(definition,recipe)
+                        if seconds and type(entry.CreationTime)=="number"
+                            and workspace:GetServerTimeNow()>=entry.CreationTime+seconds then
+                            buttonName="OkOne" -- Claim only; do not recraft this recipe in the same pass.
+                        else
+                            maintenance.potionSeen[index]=true
+                            features.EventAutoCraftPotion.status="Skipped potion still crafting"
+                        end
+                    elseif definition.HasUpgrade(nil,recipe.RequiredUpgradeId)then
                         local n=native.batchUnits(definition,recipe)
-                        for _,ingredient in ipairs(recipe.Ingredients) do
+                        for _,ingredient in ipairs(recipe.Ingredients)do
                             local cost=native.ingredientAmount(definition,ingredient,recipe.DisableUpgradesEffectPrice)
                             if cost>0 then n=math.min(n,math.floor(amount(a,ingredient.Item)/cost))end
                         end
-                        if n>=1 then
-                            local selected=nativeButton(gui,function(button)return button:GetAttribute("RecipeButton")==true and button.Name==tostring(index)end)
-                            if not selected then features.EventAutoCraftPotion.status="Waiting for potion recipe button";return 0.5 end
-                            task.wait(0.15)
-                            if not machineBoostZone(a) and director.movementEnabled~=false and enabled.EventAutoCraftPotion then
-                                local buttonName=native.batchUnits(definition,recipe)>1 and "OkMax"or "OkOne"
-                                local submitted=nativeButton(gui,function(button)return button.Name==buttonName end)
-                                features.EventAutoCraftPotion.status=submitted and "Submitted native maximum batch"or "Waiting for "..buttonName
-                                if not submitted then return 0.5 end
-                                maintenance.potionSeen[index]=true
-                                craftRuleCursor=ruleIndex+1
-                                return 2
-                            end
-                            return 0.5
-                        end
+                        if n>=1 then buttonName=n>1 and "OkMax"or "OkOne"end
+                    end
+                    if buttonName then
+                        local selected=nativeButton(gui,function(button)return button:GetAttribute("RecipeButton")==true and button.Name==tostring(index)end)
+                        if not selected then features.EventAutoCraftPotion.status="Waiting for potion recipe button";return 0.5 end
+                        task.wait(0.15)
+                        if machineBoostZone(a)or director.movementEnabled==false or not enabled.EventAutoCraftPotion then return 0.5 end
+                        if not entry then buttonName=native.batchUnits(definition,recipe)>1 and "OkMax"or "OkOne"end
+                        local submitted=nativeButton(gui,function(button)return button.Name==buttonName end)
+                        if not submitted then features.EventAutoCraftPotion.status="Waiting for "..buttonName;return 0.5 end
+                        maintenance.potionSeen[index]=true
+                        craftRuleCursor=ruleIndex+1
+                        features.EventAutoCraftPotion.status=entry and "Submitted potion claim; next recipe"or "Submitted maximum craft; next recipe"
+                        return 0.5
                     end
                 end
             end
         end
+        craftRuleCursor=ruleIndex+1
     end
     finishMachineWork(a,"craftPotion")
-    features.EventAutoCraftPotion.status="Potion pass complete"
+    features.EventAutoCraftPotion.status="Potion pass complete; cooking continues in background"
     return 2
 end
 -- [RNG-WALK] One owner for walking, native zone transport, and recovery.
@@ -1078,8 +1071,9 @@ local function createNavigation(a)
         if not hoverManager then return end
         local equipped=hover.IsEquipped(a.base.player)
         if equipped and (not director.useHoverboard or distanceToGoal<14)then
-            hoverManager.Unequip(a.base.player)
+            local removed=hoverManager.Unequip(a.base.player)
             ownedBoard=false
+            if removed then task.wait(0.3)end -- Let the character land before computing a walking path.
         elseif not equipped and director.useHoverboard and distanceToGoal>28 and clock()>=nextBoardAttempt then
             nextBoardAttempt=clock()+15
             if hoverManager.LocalCanUseHoverboard()then
@@ -1203,10 +1197,18 @@ local function createNavigation(a)
         local cached=nav.routes[key]
         if cached and cached.model==model and distance(root.Position,cached.start)<7
             and distance(goal,cached.goal)<3 then return cached.points end
-        local path=pathfinding:CreatePath({AgentRadius=2.2,AgentHeight=5,AgentCanJump=false,
+        local agentRadius=director.hoverboard and 2.2 or math.max(1.25,root.Size.X/2)
+        local path=pathfinding:CreatePath({AgentRadius=agentRadius,AgentHeight=5,AgentCanJump=false,
             AgentCanClimb=false,WaypointSpacing=7,Costs={DuyDuyNoUpgrade=math.huge,Water=math.huge}})
         path:ComputeAsync(root.Position,goal)
-        if path.Status~=Enum.PathStatus.Success then return nil end
+        if path.Status~=Enum.PathStatus.Success then
+            -- A short machine-pad approach may be absent from the navmesh.
+            -- Only use the direct leg when obstacle, floor and upgrade checks pass.
+            if distance(root.Position,goal)<=16 and clearSegment(root.Position,goal,character)then
+                return {root.Position,goal}
+            end
+            return nil
+        end
         local points={}
         for _,point in ipairs(path:GetWaypoints()) do
             if point.Action==Enum.PathWaypointAction.Jump then return nil end
@@ -1378,6 +1380,8 @@ local function createNavigation(a)
                     end
                     local leased=nav.leaseUntil and clock()<nav.leaseUntil
                     if leased and request and request.owner~=nav.leaseOwner then request=nil end
+                    if nav.recoveryNeeded and work and request and request.owner==work
+                        and distance(root.Position,request.position)<=16 then nav.recoveryNeeded=false end
                     if nav.recoveryNeeded then
                         local center=world.ZoneTeleport(instance.model,1)
                         if center then request={owner="Hub recovery road",position=center.Position,radius=5,zone=zone,acrossBoundary=true}end
