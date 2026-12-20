@@ -609,6 +609,13 @@ local function potionAllowed(a,rule)
     end
     return false
 end
+local function machineBoostZone(a)
+    -- Machine trips only run in gaps with no available boosted zone, even if
+    -- automatic travel is disabled or the director has not refreshed yet.
+    for zone=2,5 do
+        if a.zoneCmds.IsUnlocked(zone)and a.weather.Active(zone)then return zone end
+    end
+end
 local function openZoneStep()
     local a=automationDependencies()
     if not inEvent(a) then return 2 end
@@ -680,6 +687,9 @@ local diceRuleCursor=1
 local function diceTableStep()
     local a=automationDependencies()
     if not inEvent(a) then return 2 end
+    local boost=machineBoostZone(a)
+    if boost then features.EventAutoDiceTable.status="Waiting: boost zone "..boost;return 0.5 end
+    features.EventAutoDiceTable.status=#automation.diceTable==0 and "No dice recipes configured"or "Checking recipes"
     for offset=0,#automation.diceTable-1 do
         local ruleIndex=(diceRuleCursor+offset-1)%#automation.diceTable+1
         local rule=automation.diceTable[ruleIndex]
@@ -700,6 +710,7 @@ local function diceTableStep()
             end
             if n>=1 then
                 if not atMachine("ChristmasRngDiceTable","diceTable")then return 0.5 end
+                if machineBoostZone(a)then return 0.5 end
                 require(game:GetService("ReplicatedStorage").Library.Client.ChristmasRngCmds.DiceTable).Craft(rule.id,n)
                 diceRuleCursor=ruleIndex%#automation.diceTable+1
                 return 2
@@ -731,6 +742,9 @@ end
 local function craftPotionStep()
     local a=automationDependencies()
     if not inEvent(a) then return 2 end
+    local boost=machineBoostZone(a)
+    if boost then features.EventAutoCraftPotion.status="Waiting: boost zone "..boost;return 0.5 end
+    features.EventAutoCraftPotion.status=#automation.craftPotions==0 and "No potion recipes configured"or "Checking recipes"
     local definition=a.directory.HalloweenCraftingMachines.ChristmasRngPotions
     if #automation.craftPotions==0 then return 5 end
     if not atMachine(definition.MachineName,"craftPotion")then return 0.5 end
@@ -743,7 +757,7 @@ local function craftPotionStep()
         return 3
     end
     local queue=a.network.Invoke("HalloweenCraftingMachine_GetQueue")
-    if not enabled.EventAutoCraftPotion or not inEvent(a) or peppermintPriority() then return 2 end
+    if not enabled.EventAutoCraftPotion or not inEvent(a) or machineBoostZone(a) then return 2 end
     if type(queue)~="table" then return 3 end
     for _,entry in ipairs(queue) do
         if entry.MachineId==definition._id then
@@ -753,7 +767,7 @@ local function craftPotionStep()
                 and workspace:GetServerTimeNow()>=entry.CreationTime+seconds then
                 nativeButton(gui,function(button)return button:GetAttribute("RecipeButton")==true and button.Name==tostring(entry.RecipeIndex)end)
                 task.wait(0.15)
-                if not director.zone and enabled.EventAutoCraftPotion then nativeButton(gui,function(button)return button.Name=="OkOne"end)end
+                if not machineBoostZone(a) and enabled.EventAutoCraftPotion then nativeButton(gui,function(button)return button.Name=="OkOne"end)end
                 return 2
             end
         end
@@ -778,7 +792,7 @@ local function craftPotionStep()
                         if n>=1 then
                             nativeButton(gui,function(button)return button:GetAttribute("RecipeButton")==true and button.Name==tostring(index)end)
                             task.wait(0.15)
-                            if not director.zone and enabled.EventAutoCraftPotion then nativeButton(gui,function(button)return button.Name=="OkOne"end)end
+                            if not machineBoostZone(a) and enabled.EventAutoCraftPotion then nativeButton(gui,function(button)return button.Name=="OkOne"end)end
                             craftRuleCursor=ruleIndex%#automation.craftPotions+1
                             return 2
                         end
@@ -829,6 +843,18 @@ local function createNavigation(a)
     end
     local function flat(v)return Vector3.new(v.X,0,v.Z)end
     local function distance(p,q)return (flat(p-q)).Magnitude end
+    function nav.boostSegmentSafe(model,zone,p,q)
+        local steps=math.max(1,math.ceil(distance(p,q)/2))
+        for i=0,steps do
+            local point=p+(q-p)*(i/steps)
+            if not world.Inside(model,zone,point)then return false end
+        end
+        -- Leave room to brake before the weather boundary.
+        for _,offset in ipairs({Vector3.new(2,0,0),Vector3.new(-2,0,0),Vector3.new(0,0,2),Vector3.new(0,0,-2)})do
+            if not world.Inside(model,zone,q+offset)then return false end
+        end
+        return true
+    end
     local function crossesUpgrade(p,q)
         if not avoidRegion or not avoidRegion.Parent then return false end
         local center=avoidRegion.Position
@@ -985,11 +1011,16 @@ local function createNavigation(a)
     local function recover(epoch)
         if not valid(epoch) or clock()<(nav.recoveryAt or 0) then return false end
         nav.recoveryAt=clock()+30
-        nav.recoveryNeeded=true;director.fast=false
+        local instance=a.base.instance.Get()
+        local _,root=body()
+        local keepBoost=instance and root and director.zone and weather.Active(director.zone)
+            and world.Inside(instance.model,director.zone,root.Position)
+        nav.recoveryNeeded=not keepBoost
+        if not keepBoost then director.fast=false end
         stopWalking()
         nav.routes={}
         nav.requests={}
-        director.status="Replanning safe route to the hub"
+        director.status=keepBoost and "Holding boost; retrying inside zone"or "Replanning safe route to the hub"
         return false
     end
     local function transport(zone,epoch)
@@ -1094,7 +1125,10 @@ local function createNavigation(a)
         end
         local goal=request.position
         if distance(root.Position,goal)<=request.radius and math.abs(root.Position.Y-goal.Y)<9 then return true end
-        local precise=request.owner=="boostLoot"or request.owner=="stationLoot"
+        local lockedZone=director.zone==request.zone and weather.Active(request.zone)
+            and world.Inside(instance.model,request.zone,root.Position)and request.zone or nil
+        if lockedZone and clock()<(nav.boostRetryAt or 0)then return false end
+        local precise=lockedZone~=nil or request.owner=="boostLoot"or request.owner=="stationLoot"
         boardFor(precise and 0 or distance(root.Position,goal))
         if request.radius>4 then
             local toward=flat(root.Position-goal)
@@ -1109,7 +1143,21 @@ local function createNavigation(a)
         if not ground or ground.Normal.Y<0.75 then director.status="Destination has no safe floor";return false end
         goal=ground.Position+Vector3.new(0,hum.HipHeight+root.Size.Y/2,0)
         local points=route(instance.model,root,goal,request.owner,character)
+        if points and lockedZone then
+            for i=2,#points do
+                if not nav.boostSegmentSafe(instance.model,lockedZone,points[i-1],points[i])then
+                    nav.routes[request.owner]=nil;nav.boostRetryAt=clock()+2
+                    director.status="Holding boost; route leaves zone"
+                    return false
+                end
+            end
+        end
         if not points then
+            if lockedZone then
+                nav.boostRetryAt=clock()+3
+                stopWalking();director.status="Holding boost; no safe in-zone route"
+                return false
+            end
             director.status="No safe walk route"
             if nav.failedOwner~=request.owner then nav.failedOwner=request.owner;nav.failedAt=clock()end
             if clock()-(nav.failedAt or clock())>=7 then
@@ -1130,12 +1178,16 @@ local function createNavigation(a)
             local following=points[math.min(index+1,#points)]
             -- Keep turns intact; move through shallow bends without braking.
             local delta=flat(point-root.Position)
-            if delta.Magnitude>4 and index<#points then
+            if not lockedZone and delta.Magnitude>4 and index<#points then
                 local side=Vector3.new(-delta.Z,0,delta.X).Unit
                 local candidate=point+side*(amplitude*sign)
                 if clearSegment(root.Position,candidate,character) and clearSegment(candidate,following,character) then
                     point=candidate;sign=-sign;amplitude=random:NextNumber(0.35,1.15)
                 end
+            end
+            if lockedZone and not nav.boostSegmentSafe(instance.model,lockedZone,root.Position,point)then
+                stopWalking();nav.routes[request.owner]=nil;nav.boostRetryAt=clock()+2
+                director.status="Holding boost; unsafe next step";return false
             end
             if not drive(point)then director.status="Native movement path refused";stopWalking();return false end
             local issuedAt=clock()
@@ -1207,6 +1259,7 @@ local function createNavigation(a)
                     observeActualVisit(instance.model,zone)
                     director.fast=selected==2 and zone==2 and weather.Active(2)~=nil
                     director.boosting=selected~=nil and zone==selected and weather.Active(selected)~=nil
+                    if director.boosting then nav.recoveryNeeded=false end
                     local request
                     for owner,item in pairs(nav.requests) do
                         if clock()-item.seen>12 or selected and (item.zone~=selected or owner~="stationLoot" and owner~="chest") then
@@ -1237,9 +1290,12 @@ local function createNavigation(a)
                                 if piece then request={owner="boostLoot",position=piece.Position,radius=2,zone=selected} end
                             end
                             if not request then
-                                piece=world.LuckChest(instance.model,selected) or world.Ground(instance.model,selected)
-                                local position=piece and (piece:IsA("BasePart") and piece.Position or piece:GetPivot().Position)
-                                if position then request={owner="boostStand",position=position,radius=12,zone=selected} end
+                                if director.boosting then
+                                    stopWalking();director.status="Enjoying zone "..selected
+                                    return
+                                end
+                                piece=world.ZoneTeleport(instance.model,selected)
+                                if piece then request={owner="boostStand",position=piece.Position,radius=5,zone=selected} end
                             end
                         end
                     elseif director.enabled and not leased and not request and clock()-nav.lastTask>2 then
@@ -1315,7 +1371,12 @@ local function createNavigation(a)
     end
     director.SetEnabled=function(on)
         director.enabled=on==true
-        if not on then nav.recoveryNeeded=false end
+        if not on then
+            nav.recoveryNeeded=false
+            director.zone=nil;director.fast=false;director.boosting=false
+            nav.requests={};nav.leaseUntil=nil
+            director.status="Auto Boost Zones off"
+        end
         nav.cancel();nav.start()
     end
     director.IsPriority=function()return director.zone~=nil end
@@ -1336,8 +1397,8 @@ approach=function(a,position,owner,radius,zone)
 end
 local nextMachineOpen={}
 atMachine=function(name,owner)
-    if director.zone then return false end
     local a=automationDependencies()
+    if machineBoostZone(a)then return false end
     local instance=a.base.instance.Get()
     local machine
     for _,candidate in ipairs(a.machines.GetAll(name))do
@@ -1844,10 +1905,11 @@ for flag,step in pairs({EventAutoOpenZone=openZoneStep,EventAutoCraftPotion=craf
             lootZone=2
         end
         setEventToggle(flag,on,function()
-            if director.zone and flag~="EventAutoUsePotion" and flag~="EventAutoUseDice"
+            local boost=machineBoostZone(automationDependencies())
+            if boost and flag~="EventAutoUsePotion" and flag~="EventAutoUseDice"
                 and flag~="EventAutoBreakChest" and flag~="EventAutoCollectStationLoot"
                 and not(flag=="EventAutoStation"and stationSelection) then
-                features[flag].status="Waiting: boost zone "..director.zone
+                features[flag].status="Waiting: boost zone "..boost
                 return 0.5
             end
             if mutating then return 0.2 end
