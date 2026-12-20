@@ -487,7 +487,9 @@ features.EventAutoUpgrade={default=false,duy=function(on)setEventToggle("EventAu
 
 -- [RNG-AUTOMATION] Configuration is applied before toggles through the UI registry.
 local automation={craftPotions={},usePotions={},useDice={},diceTable={}}
-local maintenance={pending={},signatures={},nextScan=0}
+local maintenance={pending={},initial=true,active=false,potionSeen={}}
+local craftRuleCursor=1
+local diceRuleCursor=1
 features.Maintenance=maintenance
 local automationApi
 local function diceId(name)
@@ -566,7 +568,7 @@ function features.ConfigureAutomation(value)
         end
     end
     automation=clean
-    maintenance.pending={};maintenance.signatures={};maintenance.nextScan=0;maintenance.owner=nil
+    maintenance.pending={};maintenance.initial=true;maintenance.active=false;maintenance.potionSeen={};maintenance.owner=nil;craftRuleCursor=1;diceRuleCursor=1
 end
 local function automationDependencies()
     if automationApi then return automationApi end
@@ -582,6 +584,7 @@ local function automationDependencies()
         directory=use(lib.Directory),items=use(lib.Items),inventory=use(lib.Client.InventoryCmds),
         consumables=use(lib.Client.ConsumableCmds),effects=use(lib.Client.EffectCmds),buffs=use(lib.Client.BuffCmds),
         dice=use(lib.Client.LuckyDiceCmds),diceTypes=use(lib.Types.LuckyDice),
+        diceMerchant=use(lib.Client.ChristmasRngCmds.DiceMerchant),
         front=use(lib.Client.BreakableFrontend),merchantUtil=use(lib.Util.MerchantUtil),
         http=game:GetService("HttpService"),flags=use(lib.Client.FFlags),
         chestTypes=use(lib.Types.ChristmasRng),chestWorld=use(lib.Types.ChristmasRng.World),
@@ -625,53 +628,56 @@ local function machineBoostZone(a)
 end
 -- [RNG-MACHINE-PRIORITY] One machine owns movement until its work is drained.
 local machineFlags={craftPotion="EventAutoCraftPotion",diceTable="EventAutoDiceTable"}
-local function machineSignature(a,owner)
-    local parts={}
-    if owner=="diceTable"then
-        for _,rule in ipairs(automation.diceTable)do
-            if rule.enabled~=false then
-                parts[#parts+1]=rule.id..":"..tostring(a.diceTypes.RecipeReady(rule.id))
-                for _,ingredient in ipairs(a.diceTypes.Recipes[rule.id]or{})do
-                    parts[#parts+1]=tostring(amount(a,ingredient))
-                end
-            end
-        end
-    else
-        local definition=a.directory.HalloweenCraftingMachines.ChristmasRngPotions
-        for _,rule in ipairs(automation.craftPotions)do
-            if rule.enabled~=false then
-                for _,recipe in ipairs(definition.Recipes)do
-                    if recipe.Result:GetId()=="ChristmasRng "..rule.id.." Potion"and recipe.Result:GetTier()==rule.tier then
-                        parts[#parts+1]=tostring(definition.HasUpgrade(nil,recipe.RequiredUpgradeId))
-                        for _,ingredient in ipairs(recipe.Ingredients)do parts[#parts+1]=tostring(amount(a,ingredient.Item))end
-                    end
-                end
-            end
-        end
+local function startMachinePass()
+    maintenance.pending={};maintenance.owner=nil
+    maintenance.potionSeen={};craftRuleCursor=1;diceRuleCursor=1
+    for _,owner in ipairs({"craftPotion","diceTable"})do
+        local rules=owner=="craftPotion"and automation.craftPotions or automation.diceTable
+        if enabled[machineFlags[owner]]and #rules>0 then maintenance.pending[owner]=true end
     end
-    return table.concat(parts,":")
+    maintenance.active=next(maintenance.pending)~=nil
+    maintenance.initial=false
 end
 maintenanceOwner=function(a)
-    if clock()>=maintenance.nextScan then
-        maintenance.nextScan=clock()+2
-        for _,owner in ipairs({"craftPotion","diceTable"})do
-            local rules=owner=="craftPotion"and automation.craftPotions or automation.diceTable
-            if enabled[machineFlags[owner]]and #rules>0 then
-                local signature=machineSignature(a,owner)
-                if maintenance.signatures[owner]~=signature then maintenance.pending[owner]=true end
-                maintenance.signatures[owner]=signature
-            else maintenance.pending[owner]=nil;maintenance.signatures[owner]=nil end
-        end
+    local high=machineBoostZone(a)~=nil
+    local highFinished=maintenance.highActive==true and not high
+    maintenance.highActive=high
+    -- Initial startup may do one pass. Later passes require a speed/coin
+    -- episode to end; ingredients arriving by themselves never restart it.
+    if not maintenance.active and not high and (maintenance.initial or highFinished)then startMachinePass()end
+    if high then maintenance.initial=false end
+    for owner,flag in pairs(machineFlags)do
+        if not enabled[flag]then maintenance.pending[owner]=nil end
     end
     local owner=maintenance.owner
-    if owner and maintenance.pending[owner]and enabled[machineFlags[owner]]then return owner end
+    if owner and maintenance.pending[owner]then return owner end
     maintenance.owner=maintenance.pending.craftPotion and "craftPotion"or maintenance.pending.diceTable and "diceTable"or nil
+    if not maintenance.owner then maintenance.active=false end
     return maintenance.owner
 end
 local function finishMachineWork(a,owner)
     maintenance.pending[owner]=nil
-    maintenance.signatures[owner]=machineSignature(a,owner)
     if maintenance.owner==owner then maintenance.owner=nil end
+    if next(maintenance.pending)==nil then maintenance.active=false;maintenance.initial=false end
+end
+function features.GetMachinePassState()
+    return {pending=table.clone(maintenance.pending),potionSeen=table.clone(maintenance.potionSeen),
+        active=maintenance.active,initial=maintenance.initial,highActive=maintenance.highActive,
+        owner=maintenance.owner,craftCursor=craftRuleCursor,diceCursor=diceRuleCursor}
+end
+function features.RestoreMachinePassState(value)
+    assert(type(value)=="table","Machine pass state must be a table")
+    maintenance.pending={}
+    for owner,flag in pairs(machineFlags)do
+        if enabled[flag]and value.pending and value.pending[owner]then maintenance.pending[owner]=true end
+    end
+    maintenance.potionSeen=table.clone(value.potionSeen or{})
+    maintenance.active=value.active==true and next(maintenance.pending)~=nil
+    maintenance.initial=value.initial==true
+    maintenance.highActive=value.highActive==true
+    maintenance.owner=maintenance.pending[value.owner]and value.owner or nil
+    craftRuleCursor=math.clamp(math.floor(tonumber(value.craftCursor)or 1),1,#automation.craftPotions+1)
+    diceRuleCursor=math.clamp(math.floor(tonumber(value.diceCursor)or 1),1,#automation.diceTable+1)
 end
 local function openZoneStep()
     local a=automationDependencies()
@@ -740,7 +746,6 @@ local function useDiceStep()
     end
     return 0.5
 end
-local diceRuleCursor=1
 local function diceTableStep()
     local a=automationDependencies()
     if not inEvent(a) then return 2 end
@@ -748,8 +753,7 @@ local function diceTableStep()
     local boost=machineBoostZone(a)
     if boost then features.EventAutoDiceTable.status="Waiting: boost zone "..boost;return 0.5 end
     features.EventAutoDiceTable.status=#automation.diceTable==0 and "No dice recipes configured"or "Checking recipes"
-    for offset=0,#automation.diceTable-1 do
-        local ruleIndex=(diceRuleCursor+offset-1)%#automation.diceTable+1
+    for ruleIndex=diceRuleCursor,#automation.diceTable do
         local rule=automation.diceTable[ruleIndex]
         if rule.enabled~=false and a.diceTypes.RecipeReady(rule.id) then
             local limit=rule.amount==0 and a.diceTypes.MAX_AMOUNT or (rule.amount or 1)
@@ -770,16 +774,15 @@ local function diceTableStep()
                 if not atMachine("ChristmasRngDiceTable","diceTable")then return 0.5 end
                 if machineBoostZone(a)or director.movementEnabled==false then return 0.5 end
                 require(game:GetService("ReplicatedStorage").Library.Client.ChristmasRngCmds.DiceTable).Craft(rule.id,n)
-                diceRuleCursor=ruleIndex%#automation.diceTable+1
+                diceRuleCursor=ruleIndex+1
                 return 2
             end
         end
     end
     finishMachineWork(a,"diceTable")
-    features.EventAutoDiceTable.status="Done; no more craftable dice"
+    features.EventAutoDiceTable.status="Dice pass complete"
     return 2
 end
-local craftRuleCursor=1
 local craftUIHelpers
 local function nativeCraftHelpers(gui)
     if craftUIHelpers and craftUIHelpers.gui==gui then return craftUIHelpers end
@@ -825,24 +828,26 @@ local function craftPotionStep()
     for _,entry in ipairs(queue) do
         if entry.MachineId==definition._id then
             queuedWork=true
+            maintenance.potionSeen[entry.RecipeIndex]=true
             local recipe=definition.Recipes[entry.RecipeIndex]
             local seconds=recipe and native.duration(definition,recipe)
             if seconds and type(entry.CreationTime)=="number"
                 and workspace:GetServerTimeNow()>=entry.CreationTime+seconds then
-                nativeButton(gui,function(button)return button:GetAttribute("RecipeButton")==true and button.Name==tostring(entry.RecipeIndex)end)
+                local selected=nativeButton(gui,function(button)return button:GetAttribute("RecipeButton")==true and button.Name==tostring(entry.RecipeIndex)end)
+                if not selected then features.EventAutoCraftPotion.status="Waiting for potion claim button";return 0.5 end
                 task.wait(0.15)
                 if not machineBoostZone(a) and director.movementEnabled~=false and enabled.EventAutoCraftPotion then nativeButton(gui,function(button)return button.Name=="OkOne"end)end
                 return 2
             end
         end
     end
-    for offset=0,#automation.craftPotions-1 do
-        local ruleIndex=(craftRuleCursor+offset-1)%#automation.craftPotions+1
+    if queuedWork then features.EventAutoCraftPotion.status="Waiting for queued potions";return 1 end
+    for ruleIndex=craftRuleCursor,#automation.craftPotions do
         local rule=automation.craftPotions[ruleIndex]
         if rule.enabled~=false then
             for index,recipe in ipairs(definition.Recipes) do
                 if recipe.Result:GetId()==potion(a,rule):GetId() and recipe.Result:GetTier()==rule.tier
-                    and definition.HasUpgrade(nil,recipe.RequiredUpgradeId) then
+                    and not maintenance.potionSeen[index] and definition.HasUpgrade(nil,recipe.RequiredUpgradeId) then
                     local queued=false
                     for _,entry in ipairs(queue) do
                         if entry.MachineId==definition._id and entry.RecipeIndex==index then queued=true end
@@ -861,18 +866,20 @@ local function craftPotionStep()
                                 local buttonName=native.batchUnits(definition,recipe)>1 and "OkMax"or "OkOne"
                                 local submitted=nativeButton(gui,function(button)return button.Name==buttonName end)
                                 features.EventAutoCraftPotion.status=submitted and "Submitted native maximum batch"or "Waiting for "..buttonName
+                                if not submitted then return 0.5 end
+                                maintenance.potionSeen[index]=true
+                                craftRuleCursor=ruleIndex+1
+                                return 2
                             end
-                            craftRuleCursor=ruleIndex%#automation.craftPotions+1
-                            return 2
+                            return 0.5
                         end
                     end
                 end
             end
         end
     end
-    if queuedWork then features.EventAutoCraftPotion.status="Waiting for queued potions";return 1 end
     finishMachineWork(a,"craftPotion")
-    features.EventAutoCraftPotion.status="Done; potion queue empty"
+    features.EventAutoCraftPotion.status="Potion pass complete"
     return 2
 end
 -- [RNG-WALK] One owner for walking, native zone transport, and recovery.
@@ -915,6 +922,12 @@ local function createNavigation(a)
     end
     local function flat(v)return Vector3.new(v.X,0,v.Z)end
     local function distance(p,q)return (flat(p-q)).Magnitude end
+    function nav.presentGoal(field,present)
+        local p=field.CFrame:PointToObjectSpace(present.Position)
+        local x=math.max(0,field.Size.X/2-6)
+        local z=math.max(0,field.Size.Z/2-6)
+        return field.CFrame:PointToWorldSpace(Vector3.new(math.clamp(p.X,-x,x),field.Size.Y/2+3,math.clamp(p.Z,-z,z)))
+    end
     function nav.boostSegmentSafe(model,zone,p,q)
         local steps=math.max(1,math.ceil(distance(p,q)/2))
         for i=0,steps do
@@ -1302,6 +1315,8 @@ local function createNavigation(a)
     end
     function nav.request(position,owner,radius,zone)
         if director.movementEnabled==false then return false end
+        local work=maintenanceOwner and maintenanceOwner(a)
+        if work and owner~=work then return false end
         local instance=a.base.instance.Get()
         local _,root=body()
         if not instance or not root then return false end
@@ -1326,6 +1341,10 @@ local function createNavigation(a)
                     if director.movementEnabled==false then director.status="Auto Move off";return end
                     if not inEvent(a) then director.fast=false;director.boosting=false;return end
                     local selected=nav.selectZone()
+                    local work=maintenanceOwner and maintenanceOwner(a)
+                    if nav.workOwner~=work then
+                        nav.workOwner=work;nav.requests={};nav.leaseUntil=nil;nav.cancel()
+                    end
                     if selected~=director.zone then
                         director.zone=selected;director.fast=false;nav.cancel();nav.requests={};nav.leaseUntil=nil
                     end
@@ -1339,7 +1358,7 @@ local function createNavigation(a)
                     if director.boosting then nav.recoveryNeeded=false end
                     local request
                     for owner,item in pairs(nav.requests) do
-                        if clock()-item.seen>12 or selected and (item.zone~=selected or owner~="stationLoot" and owner~="chest") then
+                        if clock()-item.seen>12 or work and owner~=work or selected and (item.zone~=selected or owner~="stationLoot" and owner~="chest") then
                             nav.requests[owner]=nil
                         elseif not request or item.created<request.created then request=item end
                     end
@@ -1375,13 +1394,13 @@ local function createNavigation(a)
                                 if piece then request={owner="boostStand",position=piece.Position,radius=5,zone=selected} end
                             end
                         end
-                    elseif director.enabled and not leased and not request and clock()-nav.lastTask>2 then
+                    elseif director.enabled and not work and not leased and not request and clock()-nav.lastTask>2 then
                         local field=world.YardField(instance.model)
                         local present=world.PresentAnchor(instance.model)
                         if field and present then
-                            -- Stand on the field near the present; never inside its collision.
-                            local delta=flat(field.Position-present.Position)
-                            local position=present.Position+(delta.Magnitude>0 and delta.Unit*18 or Vector3.new(18,0,0))
+                            -- The present anchor is outside the actual farming
+                            -- field. Stand safely inside the field, near its side.
+                            local position=nav.presentGoal(field,present)
                             request={owner="Mega Present idle",position=position,radius=6,zone=0}
                         end
                     end
@@ -1424,6 +1443,10 @@ local function createNavigation(a)
         nav.monitor=task.defer(function()
             while not stopped do
                 local ok,selected=pcall(nav.selectZone)
+                local work=maintenanceOwner and maintenanceOwner(a)
+                if nav.workOwner~=work then
+                    nav.workOwner=work;nav.requests={};nav.leaseUntil=nil;nav.cancel()
+                end
                 if nav.recovering then director.fast=false;task.wait(0.2);continue end
                 if ok and selected~=director.zone then
                     director.zone=selected;director.fast=false;nav.requests={};nav.leaseUntil=nil;nav.cancel()
@@ -1596,39 +1619,28 @@ useSpeedDice=function()
         useInventoryDice(a,id)
     end
 end
+-- [RNG-NATIVE-AUTO-BUY] Maintain the native setting; never submit purchases.
+local nextDiceAutoAttempt=0
 local function buyDiceStep()
     local a=automationDependencies()
-    if not inEvent(a) then return 3 end
-    local id="ChristmasRngDiceMerchant"
-    local offers=a.network.Invoke("Merchant_GetOffers")
-    if not enabled.EventAutoBuyDice or not inEvent(a) then return 3 end
-    local shop=type(offers)=="table" and offers[id]
-    if not shop or type(shop.Offers)~="table" then return 5 end
+    local feature=features.EventAutoBuyDice
+    if not inEvent(a) then return 2 end
     local data=a.save.Get()
-    if not data then return 3 end
-    local respect=a.merchantUtil.RespectLevelFromExperience((data.MerchantExperience or {})[id] or 0)
-    for slot,offer in pairs(shop.Offers) do
-        if offer.Stock>0 and respect>=offer.Respect then
-            local item=a.items.From(offer.ItemData.class,offer.ItemData.data)
-            local price=a.items.From(offer.PriceData.class,offer.PriceData.data)
-            local isDice=a.diceTypes.ItemInfo.Standard[item:GetId()] or a.diceTypes.ItemInfo.Mega[item:GetId()]
-            if isDice and amount(a,price)>=price:GetAmount() then
-                local machine=a.machines.GetAll(a.directory.Merchants[id].MachineName)[1]
-                if not machine then return 3 end
-                if not approach(a,machine.Position,"merchant") then return 0.5 end
-                if not a.machines.CanUse(machine.MachineName) then return 2 end
-                local gui=require(game:GetService("ReplicatedStorage").Library.Client.GUI).Merchant()
-                nativeButton(gui,function(button,callback)
-                    if button.Name~="Buy" and button.Name~="BuyButton"then return false end
-                    for _,value in ipairs(debug.getupvalues(callback))do if tostring(value)==tostring(slot)then return true end end
-                    return false
-                end)
-                return 2
-            end
-        end
+    if not data or not data.ChristmasRng then feature.status="Waiting for save";return 2 end
+    if data.ChristmasRng.AutoDiceBuy==true then feature.status="Native Auto Dice Buy on";return 2 end
+    if a.diceMerchant.AutoDiceBuyOn()==true then feature.status="Waiting for native auto-buy confirmation";return 2 end
+    if clock()<nextDiceAutoAttempt then return 2 end
+    if a.base.tree.Power(a.base.player,"AutoDiceBuy")<=0 then
+        feature.status="Unlock native Auto Dice Buy first";return 5
     end
-    return 5
+    nextDiceAutoAttempt=clock()+10
+    local ok,reason=a.diceMerchant.SetAutoDiceBuy(true)
+    feature.status=ok and "Enabled native Auto Dice Buy"or tostring(reason or "Native auto-buy setting was not accepted")
+    return 2
 end
+features.EventAutoBuyDice={default=false,duy=function(on)
+    setEventToggle("EventAutoBuyDice",on,function()return buyDiceStep()end)
+end}
 local chestTargetUid,chestTargetModel,chestInstance
 local function clearChestTarget()
     chestTargetUid,chestTargetModel,chestInstance=nil,nil,nil
@@ -1977,10 +1989,17 @@ function stats.ReadEvent()
 end
 for flag,step in pairs({EventAutoOpenZone=openZoneStep,EventAutoCraftPotion=craftPotionStep,
     EventAutoUsePotion=usePotionStep,EventAutoUseDice=useDiceStep,EventAutoDiceTable=diceTableStep,
-    EventAutoBuyDice=buyDiceStep,EventAutoBreakChest=chestStep,EventAutoStation=stationStep,
+    EventAutoBreakChest=chestStep,EventAutoStation=stationStep,
     EventAutoCollectStationLoot=collectStationStep,EventAutoElfToday=elfStep}) do
     features[flag]={default=false,duy=function(on)
-        if flag=="EventAutoCraftPotion"or flag=="EventAutoDiceTable"then maintenance.nextScan=0 end
+        if on and not enabled[flag]and(flag=="EventAutoCraftPotion"or flag=="EventAutoDiceTable")then
+            maintenance.initial=true
+            if maintenance.active then
+                local owner=flag=="EventAutoCraftPotion"and "craftPotion"or "diceTable"
+                maintenance.pending[owner]=true
+                if owner=="craftPotion"then maintenance.potionSeen={};craftRuleCursor=1 else diceRuleCursor=1 end
+            end
+        end
         if not on and navigation then
             local owner=({EventAutoOpenZone="openZone",EventAutoCraftPotion="craftPotion",EventAutoDiceTable="diceTable",
                 EventAutoBuyDice="merchant",EventAutoBreakChest="chest",EventAutoStation="station",
@@ -2006,7 +2025,7 @@ for flag,step in pairs({EventAutoOpenZone=openZoneStep,EventAutoCraftPotion=craf
             end
             local ownWork=flag=="EventAutoCraftPotion"and "craftPotion"or flag=="EventAutoDiceTable"and "diceTable"or nil
             if ownWork and work~=ownWork then
-                features[flag].status=work and "Waiting: "..work or "Done; waiting for new ingredients"
+                features[flag].status=work and "Waiting: "..work or "Pass done; waiting for speed/coin cycle"
                 return 1
             end
             local boost=machineBoostZone(a)
