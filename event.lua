@@ -193,16 +193,19 @@ local function boostZoneActive()
     return director.enabled and director.boosting==true
 end
 -- [RNG-BOOST-ROLL] UI/launcher and automatic weather changes share the registry.
-local rollControl,boostRollActive
+local rollControl,boostRollActive,boostRollRestore
 function features.SetRollControl(setter) rollControl=setter;boostRollActive=nil end
 function features.SyncBoostRoll(active)
     active=active==true
     if boostRollActive==active then return end
     local previous=boostRollActive
+    if active then boostRollRestore=enabled.EventAutoRoll==true end
     if active or previous==true then
-        if rollControl then rollControl(active)
-        else features.EventAutoRoll.duy(active)end
+        local target=active or boostRollRestore==true
+        if rollControl then rollControl(target)
+        else features.EventAutoRoll.duy(target)end
     end
+    if not active then boostRollRestore=nil end
     boostRollActive=active
 end
 function features.SetPriorityReader(reader)
