@@ -768,8 +768,8 @@ local function renderEvent(data)
     setText(right[4],"Station slots: "..data.stationUsed.." / "..data.stationSlots)
     setText(right[5],"Rolls: "..formatNumber(data.rolls))
     setText(right[6],"Luck: x"..formatNumber(data.luck))
-    setText(right[7],"Top rolls: "..(data.rollRank and "#"..data.rollRank or "Waiting for leaderboard"))
-    setText(right[8],"Top luck: "..(data.luckRank and "#"..data.luckRank or "Waiting for leaderboard"))
+    setText(right[7],"Top rolls: "..(data.rollRank and "#"..data.rollRank or data.rollRankStatus or "Waiting for leaderboard"))
+    setText(right[8],"Top luck: "..(data.luckRank and "#"..data.luckRank or data.luckRankStatus or "Waiting for leaderboard"))
 end
 -- [UI-STATS-PETS] — thẻ theo key, chỉ sửa/chèn/xóa phần đã đổi.
 local cards={}
