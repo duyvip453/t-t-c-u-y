@@ -648,7 +648,26 @@ local function machineBoostZone(a)
     end
 end
 -- [RNG-MACHINE-PRIORITY] One machine owns movement until its work is drained.
-local machineFlags={craftPotion="EventAutoCraftPotion",diceTable="EventAutoDiceTable"}
+local machineFlags={craftPotion="EventAutoCraftPotion",diceTable="EventAutoDiceTable",elfWorkshop="EventAutoElfWorkshop"}
+local workshop={phase="approach",retryAt=0,claimed=0}
+features.ElfWorkshopState=workshop
+local function workshopParts(a)
+    local instance=a.base.instance.Get()
+    local yard=instance and instance.model:FindFirstChild("Yard")
+    local rooms=yard and yard:FindFirstChild("Rooms")
+    local room=rooms and rooms:FindFirstChild("Workshop")
+    local facade=room and room:FindFirstChild("Facade")
+    local interior=room and room:FindFirstChild("Interior")
+    return facade and facade:FindFirstChild("Entry"),interior,
+        interior and interior:FindFirstChild("Arrive"),interior and interior:FindFirstChild("Pad")
+end
+local function insideWorkshop(interior,position)
+    local volume=interior and interior:FindFirstChild("Volume")
+    if not volume or not volume:IsA("BasePart")then return false end
+    local p=volume.CFrame:PointToObjectSpace(position)
+    return math.abs(p.X)<=volume.Size.X/2 and math.abs(p.Z)<=volume.Size.Z/2
+        and math.abs(p.Y)<=volume.Size.Y/2+3
+end
 local function startMachinePass()
     maintenance.pending={};maintenance.owner=nil
     maintenance.potionSeen={};craftRuleCursor=1;diceRuleCursor=1
@@ -656,6 +675,7 @@ local function startMachinePass()
         local rules=owner=="craftPotion"and automation.craftPotions or automation.diceTable
         if enabled[machineFlags[owner]]and #rules>0 then maintenance.pending[owner]=true end
     end
+    if enabled.EventAutoElfWorkshop then maintenance.pending.elfWorkshop=true end
     maintenance.active=next(maintenance.pending)~=nil
     maintenance.initial=false
 end
@@ -672,7 +692,8 @@ maintenanceOwner=function(a)
     end
     local owner=maintenance.owner
     if owner and maintenance.pending[owner]then return owner end
-    maintenance.owner=maintenance.pending.craftPotion and "craftPotion"or maintenance.pending.diceTable and "diceTable"or nil
+    maintenance.owner=maintenance.pending.craftPotion and "craftPotion"or maintenance.pending.diceTable and "diceTable"
+        or maintenance.pending.elfWorkshop and "elfWorkshop"or nil
     if not maintenance.owner then maintenance.active=false end
     return maintenance.owner
 end
@@ -699,6 +720,128 @@ function features.RestoreMachinePassState(value)
     maintenance.owner=maintenance.pending[value.owner]and value.owner or nil
     craftRuleCursor=math.clamp(math.floor(tonumber(value.craftCursor)or 1),1,#automation.craftPotions+1)
     diceRuleCursor=math.clamp(math.floor(tonumber(value.diceCursor)or 1),1,#automation.diceTable+1)
+end
+-- [RNG-ELF-WORKSHOP] Exact IDs from Types.ChristmasRng.DICE, never substring matching.
+local workshopPriority={"Fire","LD1","LD3","Mega2","Mega1","LD2"}
+local function workshopChoice(offers,types,items)
+    if type(offers)~="table"then return nil end
+    local ranks={}
+    for rank,key in ipairs(workshopPriority)do
+        local id=types.DICE[key]
+        if id then ranks[id]=rank end
+    end
+    local selected,best
+    for slot,offer in ipairs(offers or{})do
+        local packet=offer.Item
+        if type(packet)=="table"and packet.class=="Misc"and type(packet.data)=="table"then
+            local ok,item=pcall(items.From,packet.class,table.clone(packet.data))
+            local rank=ok and item and ranks[item:GetId()]
+            if rank and (not best or rank<best)then selected,best=slot,rank end
+        end
+    end
+    return selected
+end
+features.WorkshopChoice=workshopChoice
+local function workshopStep()
+    local a=automationDependencies()
+    local feature=(features :: any).EventAutoElfWorkshop
+    if not inEvent(a)or director.movementEnabled==false or machineBoostZone(a)then return 0.5 end
+    if clock()<workshop.retryAt then return 0.25 end
+    local lib:any=game:GetService("ReplicatedStorage"):FindFirstChild("Library")
+    local native=input.workshopApi or require(lib.Client.ChristmasRngCmds.Rooms)
+    local rooms=input.workshopRooms or require(lib.Util.ChristmasRngRooms)
+    local entry,interior,arrive,pad=workshopParts(a)
+    local character=a.base.player.Character
+    local root=character and character:FindFirstChild("HumanoidRootPart")
+    if not entry or not interior or not arrive or not pad or not root then
+        feature.status="Waiting for Workshop room";return 2
+    end
+    local held=rooms.Held(a.base.player,"Workshop")
+    local offers=held and held.Offers
+    local function status(text)feature.status=text;workshop.status=text end
+    local function move(position,radius)return approach(a,position,"elfWorkshop",radius,0)end
+    -- Recover after a reload that happened after claiming but before walking out.
+    if not held and insideWorkshop(interior,root.Position)and workshop.phase~="claimPending"then workshop.phase="exit"end
+    if workshop.phase=="claimPending"then
+        if type(offers)~="table"then
+            workshop.phase="exit";workshop.claimed+=1;workshop.pendingAt=nil
+        else
+            status("Waiting for Workshop reward confirmation")
+            -- Do not spend another key or submit another choice after an ambiguous response.
+            return 0.5
+        end
+    end
+    if workshop.phase=="exit"then
+        status("Walking out of Workshop")
+        if insideWorkshop(interior,root.Position)then
+            if not move(arrive.Position,2)then return 0.25 end
+        end
+        local direction=entry.Position-arrive.Position
+        direction=Vector3.new(direction.X,0,direction.Z)
+        if direction.Magnitude<1 then status("Waiting for safe Workshop exit");return 2 end
+        if not move(entry.Position+direction.Unit*8,2)then return 0.25 end
+        workshop.phase="closing";workshop.retryAt=clock()+2
+        return 0.25
+    end
+    if workshop.phase=="closing"then
+        status("Waiting for Workshop door to close")
+        if held~=nil then return 0.5 end
+        workshop.phase="approach";workshop.openPending=nil
+        if amount(a,a.items.Misc(a.chestTypes.KEY))<1 then
+            status("No Workshop keys; pass complete")
+            finishMachineWork(a,"elfWorkshop");return 2
+        end
+    end
+    if type(offers)~="table"then
+        if held then
+            status("Waiting for Workshop offers")
+            return 0.5
+        end
+        if amount(a,a.items.Misc(a.chestTypes.KEY))<1 then
+            status("No Workshop keys; pass complete")
+            finishMachineWork(a,"elfWorkshop");return 2
+        end
+        workshop.phase="approach"
+        status("Walking to Elf's Workshop door")
+        if not move(entry.Position,3)then return 0.25 end
+        if workshop.openPending then
+            status("Waiting for Workshop door confirmation")
+            return 0.5
+        end
+        if not enabled.EventAutoElfWorkshop or machineBoostZone(a)or director.movementEnabled==false then return 0.5 end
+        workshop.openPending=true
+        local ok,accepted,reason=pcall(native.Enter,"Workshop")
+        workshop.retryAt=clock()+1.2
+        if ok and accepted==false then
+            workshop.openPending=nil;workshop.retryAt=clock()+5
+            status(tostring(reason or "Workshop door refused"))
+        else status("Opening Workshop door")end
+        return 0.25
+    end
+    workshop.openPending=nil
+    workshop.phase="enter"
+    status("Walking inside Workshop")
+    if not insideWorkshop(interior,root.Position)and not move(arrive.Position,2)then return 0.25 end
+    status("Walking to Workshop stall")
+    if not move(pad.Position,2)then return 0.25 end
+    -- Re-read the actual offered items after walking; an old slot is never reused.
+    held=rooms.Held(a.base.player,"Workshop")
+    offers=held and held.Offers
+    local slot=workshopChoice(offers,a.chestTypes,a.items)
+    if not slot then status("No configured dice in Workshop offers");return 2 end
+    if not enabled.EventAutoElfWorkshop or director.movementEnabled==false or machineBoostZone(a)then return 0.5 end
+    local packet=offers[slot].Item
+    workshop.selected=a.items.From(packet.class,table.clone(packet.data)):GetId()
+    workshop.phase="claimPending";workshop.pendingAt=clock()
+    local ok,accepted,reason=pcall(native.Accept,slot)
+    if ok and accepted==true then
+        workshop.phase="exit";workshop.claimed+=1;workshop.pendingAt=nil
+        status("Claimed "..workshop.selected.."; leaving Workshop")
+    elseif ok and accepted==false then
+        workshop.phase="enter";workshop.retryAt=clock()+5
+        status(tostring(reason or "Workshop choice refused"))
+    else status("Waiting for Workshop reward confirmation")end
+    return 0.25
 end
 local function openZoneStep()
     local a=automationDependencies()
@@ -998,6 +1141,8 @@ local function createNavigation(a)
         avoidRegion=region
     end
     local function currentZone(model,position)
+        local _,interior=workshopParts(a)
+        if insideWorkshop(interior,position)then return 0 end
         if world.InsideYard(model,position) then return 0 end
         return a.zones.ZoneAt(a.base.player) or 1
     end
@@ -1269,6 +1414,7 @@ local function createNavigation(a)
             and world.Inside(instance.model,request.zone,root.Position)and request.zone or nil
         if lockedZone and clock()<(nav.boostRetryAt or 0)then return false end
         local precise=lockedZone~=nil or request.owner=="boostLoot"or request.owner=="stationLoot"
+            or request.owner=="elfWorkshop"and workshop.phase~="approach"
         boardFor(precise and 0 or distance(root.Position,goal))
         if request.radius>4 then
             local toward=flat(root.Position-goal)
@@ -1318,7 +1464,7 @@ local function createNavigation(a)
             local following=points[math.min(index+1,#points)]
             -- Keep turns intact; move through shallow bends without braking.
             local delta=flat(point-root.Position)
-            if not lockedZone and delta.Magnitude>4 and index<#points then
+            if not precise and delta.Magnitude>4 and index<#points then
                 local side=Vector3.new(-delta.Z,0,delta.X).Unit
                 local candidate=point+side*(amplitude*sign)
                 if clearSegment(root.Position,candidate,character) and clearSegment(candidate,following,character) then
@@ -2062,20 +2208,20 @@ end
 for flag,step in pairs({EventAutoOpenZone=openZoneStep,EventAutoCraftPotion=craftPotionStep,
     EventAutoUsePotion=usePotionStep,EventAutoUseDice=useDiceStep,EventAutoDiceTable=diceTableStep,
     EventAutoBreakChest=chestStep,EventAutoStation=stationStep,
-    EventAutoCollectStationLoot=collectStationStep,EventAutoElfToday=elfStep}) do
+    EventAutoCollectStationLoot=collectStationStep,EventAutoElfToday=elfStep,EventAutoElfWorkshop=workshopStep}) do
     features[flag]={default=false,duy=function(on)
-        if on and not enabled[flag]and(flag=="EventAutoCraftPotion"or flag=="EventAutoDiceTable")then
+        if on and not enabled[flag]and(flag=="EventAutoCraftPotion"or flag=="EventAutoDiceTable"or flag=="EventAutoElfWorkshop")then
             maintenance.initial=true
             if maintenance.active then
-                local owner=flag=="EventAutoCraftPotion"and "craftPotion"or "diceTable"
+                local owner=flag=="EventAutoCraftPotion"and "craftPotion"or flag=="EventAutoDiceTable"and "diceTable"or "elfWorkshop"
                 maintenance.pending[owner]=true
-                if owner=="craftPotion"then maintenance.potionSeen={};craftRuleCursor=1 else diceRuleCursor=1 end
+                if owner=="craftPotion"then maintenance.potionSeen={};craftRuleCursor=1 elseif owner=="diceTable"then diceRuleCursor=1 end
             end
         end
         if not on and navigation then
             local owner=({EventAutoOpenZone="openZone",EventAutoCraftPotion="craftPotion",EventAutoDiceTable="diceTable",
                 EventAutoBuyDice="merchant",EventAutoBreakChest="chest",EventAutoStation="station",
-                EventAutoCollectStationLoot="stationLoot",EventAutoElfToday="elf"})[flag]
+                EventAutoCollectStationLoot="stationLoot",EventAutoElfToday="elf",EventAutoElfWorkshop="elfWorkshop"})[flag]
             if owner then
                 navigation.requests[owner]=nil
                 if navigation.leaseOwner==owner then navigation.leaseUntil=nil end
@@ -2095,7 +2241,8 @@ for flag,step in pairs({EventAutoOpenZone=openZoneStep,EventAutoCraftPotion=craf
             if not consumable and director.movementEnabled==false then
                 features[flag].status="Waiting: Auto Move off";return 0.5
             end
-            local ownWork=flag=="EventAutoCraftPotion"and "craftPotion"or flag=="EventAutoDiceTable"and "diceTable"or nil
+            local ownWork=flag=="EventAutoCraftPotion"and "craftPotion"or flag=="EventAutoDiceTable"and "diceTable"
+                or flag=="EventAutoElfWorkshop"and "elfWorkshop"or nil
             if ownWork and work~=ownWork then
                 features[flag].status=work and "Waiting: "..work or "Pass done; waiting for speed/coin cycle"
                 return 1
