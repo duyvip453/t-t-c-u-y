@@ -668,6 +668,17 @@ local function insideWorkshop(interior,position)
     return math.abs(p.X)<=volume.Size.X/2 and math.abs(p.Z)<=volume.Size.Z/2
         and math.abs(p.Y)<=volume.Size.Y/2+3
 end
+local function workshopCorridor(entry,arrive,position)
+    if not entry or not arrive then return false end
+    local start=Vector3.new(entry.Position.X,0,entry.Position.Z)
+    local finish=Vector3.new(arrive.Position.X,0,arrive.Position.Z)
+    local point=Vector3.new(position.X,0,position.Z)
+    local delta=finish-start
+    local length=delta:Dot(delta)
+    local t=length>0 and math.clamp((point-start):Dot(delta)/length,0,1)or 0
+    return (point-(start+delta*t)).Magnitude<=8
+        and math.abs(position.Y-(entry.Position.Y+(arrive.Position.Y-entry.Position.Y)*t))<=12
+end
 local function startMachinePass()
     maintenance.pending={};maintenance.owner=nil
     maintenance.potionSeen={};craftRuleCursor=1;diceRuleCursor=1
@@ -761,7 +772,8 @@ local function workshopStep()
     local function status(text)feature.status=text;workshop.status=text end
     local function move(position,radius)return approach(a,position,"elfWorkshop",radius,0)end
     -- Recover after a reload that happened after claiming but before walking out.
-    if not held and insideWorkshop(interior,root.Position)and workshop.phase~="claimPending"then workshop.phase="exit"end
+    if not held and insideWorkshop(interior,root.Position)
+        and(workshop.phase=="approach"or workshop.phase=="enter")then workshop.phase="exit"end
     if workshop.phase=="claimPending"then
         if type(offers)~="table"then
             workshop.phase="exit";workshop.claimed+=1;workshop.pendingAt=nil
@@ -776,10 +788,11 @@ local function workshopStep()
         if insideWorkshop(interior,root.Position)then
             if not move(arrive.Position,2)then return 0.25 end
         end
-        local direction=entry.Position-arrive.Position
-        direction=Vector3.new(direction.X,0,direction.Z)
-        if direction.Magnitude<1 then status("Waiting for safe Workshop exit");return 2 end
-        if not move(entry.Position+direction.Unit*8,2)then return 0.25 end
+        workshop.phase="exitDoor"
+    end
+    if workshop.phase=="exitDoor"then
+        status("Walking to front of Workshop door")
+        if not move(entry.Position,2)then return 0.25 end
         workshop.phase="closing";workshop.retryAt=clock()+2
         return 0.25
     end
@@ -1141,8 +1154,8 @@ local function createNavigation(a)
         avoidRegion=region
     end
     local function currentZone(model,position)
-        local _,interior=workshopParts(a)
-        if insideWorkshop(interior,position)then return 0 end
+        local entry,interior,arrive=workshopParts(a)
+        if insideWorkshop(interior,position)or workshopCorridor(entry,arrive,position)then return 0 end
         if world.InsideYard(model,position) then return 0 end
         return a.zones.ZoneAt(a.base.player) or 1
     end
