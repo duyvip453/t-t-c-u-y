@@ -742,15 +742,20 @@ local function workshopChoice(offers,types,items)
         if id then ranks[id]=rank end
     end
     local selected,best
+    local fallback={}
     for slot,offer in ipairs(offers or{})do
-        local packet=offer.Item
-        if type(packet)=="table"and packet.class=="Misc"and type(packet.data)=="table"then
+        local packet=type(offer)=="table"and offer.Item
+        if type(packet)=="table"and type(packet.class)=="string"and type(packet.data)=="table"then
             local ok,item=pcall(items.From,packet.class,table.clone(packet.data))
-            local rank=ok and item and ranks[item:GetId()]
-            if rank and (not best or rank<best)then selected,best=slot,rank end
+            if ok and item then
+                fallback[#fallback+1]=slot
+                local rank=packet.class=="Misc"and ranks[item:GetId()]
+                if rank and (not best or rank<best)then selected,best=slot,rank end
+            end
         end
     end
-    return selected
+    if selected then return selected end
+    return #fallback>0 and fallback[math.random(1,#fallback)]or nil
 end
 features.WorkshopChoice=workshopChoice
 local function workshopStep()
@@ -841,7 +846,7 @@ local function workshopStep()
     held=rooms.Held(a.base.player,"Workshop")
     offers=held and held.Offers
     local slot=workshopChoice(offers,a.chestTypes,a.items)
-    if not slot then status("No configured dice in Workshop offers");return 2 end
+    if not slot then status("Waiting for valid Workshop offers");return 2 end
     if not enabled.EventAutoElfWorkshop or director.movementEnabled==false or machineBoostZone(a)then return 0.5 end
     local packet=offers[slot].Item
     workshop.selected=a.items.From(packet.class,table.clone(packet.data)):GetId()
