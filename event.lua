@@ -277,6 +277,9 @@ function features.EnterEvent(cancelled)
     end
     if ready() then return true end
     if stopped or cancelled and cancelled() then return false,"Startup cancelled" end
+    if instance.GetInstanceID()=="NightSled"then
+        return true,"Night Sled active; RNG actions paused"
+    end
     instance.Enter("ChristmasRng")
     local deadline=clock()+30
     while not stopped and not (cancelled and cancelled()) and clock()<deadline do
@@ -379,6 +382,21 @@ local function scriptPressGuarded(roll)
     if not ok then error(guarded,0)end
     return guarded
 end
+-- Native Roll owns its in-flight flag. Read it without changing locks or upvalues.
+local busyRollFunction,busyRollSlot
+local function nativeRollBusy(roll)
+    if not debug or type(debug.getupvalues)~="function"or type(debug.getupvalue)~="function"then return false end
+    if busyRollFunction~=roll.Roll then
+        busyRollFunction,busyRollSlot=roll.Roll,nil
+        for slot,value in ipairs(debug.getupvalues(roll.Roll))do
+            if type(value)=="boolean"then
+                if busyRollSlot then busyRollSlot=nil;break end
+                busyRollSlot=slot
+            end
+        end
+    end
+    return busyRollSlot~=nil and debug.getupvalue(roll.Roll,busyRollSlot)==true
+end
 local function rollStep(api)
     finishPendingRoll(api)
     if api.instance.GetInstanceID()~="ChristmasRng" then
@@ -391,6 +409,7 @@ local function rollStep(api)
     rollRuntime.mode="Fast roll"
     if useSpeedDice then useSpeedDice() end
     if not prepareFastRoll(api)then return 0.05 end
+    if api.instance.GetInstanceID()~="ChristmasRng"then return 0.1 end
     local roll=api.roll
     local definition=api.eggs.ChristmasRng
     -- Recompute while waiting: potion/weather speed can change mid-cycle.
@@ -400,6 +419,10 @@ local function rollStep(api)
     if clock()<nextRoll then return math.min(0.1,math.max(0.01,nextRoll-clock()))end
     if roll.IsRollingHidden() or roll.IsStoppingHiddenRoll()or roll.IsRevealing()
         or roll.UpgradesOpen()or scriptPressGuarded(roll)then return 0.05 end
+    if nativeRollBusy(roll)then
+        rollRuntime.busyWaits=(rollRuntime.busyWaits or 0)+1
+        return 0.05
+    end
     rollStartedAt=clock()
     nextRoll=rollStartedAt+cooldown
     ownRollEvent=true
@@ -530,6 +553,7 @@ local function diceId(name)
         ["mega dice ii"]="Mega Lucky Dice II V3",["mega dice 2"]="Mega Lucky Dice II V3",
         ["mega lucky dice ii"]="Mega Lucky Dice II V3",["mega lucky dice 2"]="Mega Lucky Dice II V3",
         ["mega lucky dice ii v3"]="Mega Lucky Dice II V3",
+        ["giga dice"]="Giga Dice V3",["giga dice v3"]="Giga Dice V3",
     }
     return aliases[normalized]
 end
@@ -567,7 +591,7 @@ function features.ConfigureAutomation(value)
                 if key=="craftPotions" then copy.amount=0 end -- Native maximum batch, independent of legacy amount.
             else
                 copy.id=assert(diceId(copy.id),
-                    ("%s[%d]: unknown dice %q. Use Lucky Dice / Lucky Dice II / Lucky Dice III / Mega Lucky Dice / Mega Lucky Dice II / Icey Dice")
+                    ("%s[%d]: unknown dice %q. Use Lucky Dice / Lucky Dice II / Lucky Dice III / Mega Lucky Dice / Mega Lucky Dice II / Icey Dice / Giga Dice")
                         :format(key,index,rule.id))
             end
             assert(copy.enabled==nil or type(copy.enabled)=="boolean","enabled must be true/false")
@@ -582,7 +606,7 @@ function features.ConfigureAutomation(value)
                 assert(table.find({"RollFaster","MoreCoins","GoldRainbow","Shiny"},copy.id),"Unknown potion")
                 assert(copy.tier and copy.tier>=1 and copy.tier<=3,"Potion tier must be 1..3")
             else
-                assert(table.find({"Lucky Dice V3","Lucky Dice II V3","Lucky Dice III V3","Fire Dice V3","Mega Lucky Dice V3","Mega Lucky Dice II V3"},copy.id),"Unknown dice")
+                assert(table.find({"Lucky Dice V3","Lucky Dice II V3","Lucky Dice III V3","Fire Dice V3","Mega Lucky Dice V3","Mega Lucky Dice II V3","Giga Dice V3"},copy.id),"Unknown dice")
             end
             clean[key][#clean[key]+1]=copy
         end
