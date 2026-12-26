@@ -486,7 +486,17 @@ local function miniGameStep(api)
         if not miniGame.inside then miniGame.joined+=1 end
         miniGame.inside=true;miniGame.entering=false;miniGame.entryAt=nil;miniGame.nativePaused=false
         local native=miniGameDependencies()
-        feature.status=native.raid.Active()and "In round; waiting"or "Waiting for native launch/return"
+        if native.raid.Active()then
+            local meter,state=native.raid.BoostMeter()
+            if state=="Ready"and meter>=1 and clock()>=(miniGame.nextBoostAt or 0)then
+                miniGame.nextBoostAt=clock()+0.5
+                native.raid.Boost() -- Native pending/cooldown checks remain authoritative.
+                miniGame.boostRequests=(miniGame.boostRequests or 0)+1
+            end
+            feature.status="In round; "..tostring(state)
+            return 0.2
+        end
+        feature.status="Waiting for native launch/return"
         return 0.5
     end
     if miniGame.inside then
