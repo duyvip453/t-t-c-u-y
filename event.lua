@@ -358,6 +358,18 @@ local function prepareFastRoll(api)
             end
         end
     end
+    -- Instance hooks may restore the native animated worker AFTER fast ownership
+    -- was acquired. Reclaim it on later ticks as well, without touching a live
+    -- request/reveal lock. Re-arm the same native mode after disableAuto disarms it.
+    if releaseRollOwner and api.front.AutoRolling==true then
+        api.nativeRollUI.disableAuto()
+        if rollRuntime.autoMode then
+            api.network.Fire(api.autoCommands.arm)
+            rollRuntime.modeRequestedAt=clock()
+        end
+        rollRuntime.nativeResyncs=(rollRuntime.nativeResyncs or 0)+1
+        return false
+    end
     if rollRuntime.autoMode and not api.save.Get().RngAutoRolling then
         assert(clock()-rollRuntime.modeRequestedAt<10,"Auto Roll mode was not confirmed; native protocol may have changed")
         return false
@@ -464,6 +476,7 @@ local miniGameApi
 local function restoreMiniGameRoll(api)
     if not miniGame.nativePaused then return end
     miniGame.nativePaused=false
+    if enabled.EventAutoRoll then return end -- The fast worker resumes itself.
     if releaseRollOwner then releaseRollOwner();return end
     if api.instance.GetInstanceID()=="ChristmasRng"and input.resumeNativeRoll~=false then
         api.nativeRollUI.enableAuto(api.eggs.ChristmasRng)
@@ -484,7 +497,7 @@ local function miniGameStep(api)
     local id=api.instance.GetInstanceID()
     if id=="NightSled"then
         if not miniGame.inside then miniGame.joined+=1 end
-        miniGame.inside=true;miniGame.entering=false;miniGame.entryAt=nil;miniGame.nativePaused=false
+        miniGame.inside=true;miniGame.entering=false;miniGame.entryAt=nil
         local native=miniGameDependencies()
         if native.raid.Active()then
             local meter,state=native.raid.BoostMeter()
@@ -504,6 +517,7 @@ local function miniGameStep(api)
         miniGame.retryAt=clock()+3
     end
     if id~="ChristmasRng"then feature.status="Waiting: Christmas RNG";return 1 end
+    if not miniGame.entering then restoreMiniGameRoll(api)end
     if not miniGamePriority()then
         restoreMiniGameRoll(api)
         miniGame.entering=false;miniGame.entryAt=nil;feature.status="Waiting: Auto Move off";return 0.5
@@ -572,6 +586,7 @@ end
 local function restoreSantaRoll(api)
     if not evilSanta.nativePaused then return end
     evilSanta.nativePaused=false
+    if enabled.EventAutoRoll then return end
     if releaseRollOwner then releaseRollOwner();return end
     if api.instance.GetInstanceID()=="ChristmasRng"and input.resumeNativeRoll~=false then
         api.nativeRollUI.enableAuto(api.eggs.ChristmasRng)
