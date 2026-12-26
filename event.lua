@@ -185,6 +185,11 @@ local priorityReader
 local director={enabled=true,movementEnabled=true,useHoverboard=true,zone=nil,fast=false,status="Idle",recoveries=0}
 features.ZoneDirector=director
 local navigation -- Created lazily, so loading this module never starts a worker.
+local miniGame={entering=false,nativePaused=false,retryAt=0,joined=0,completed=0}
+features.MiniGame=miniGame
+local function miniGamePriority()
+    return enabled.EventAutoPlayMiniGame==true and director.movementEnabled~=false
+end
 local function speedZoneActive()
     if readBoostZone then return readBoostZone()==2 end
     return director.enabled and director.fast==true
@@ -399,9 +404,12 @@ local function nativeRollBusy(roll)
 end
 local function rollStep(api)
     finishPendingRoll(api)
+    -- Let the last native request finish before handing over to SledDeck.
+    if miniGame.entering then rollRuntime.mode="Waiting: mini game entry";return 0.1 end
     if api.instance.GetInstanceID()~="ChristmasRng" then
         if releaseRollOwner then releaseRollOwner()end
         if nativeRollOwned then api.nativeRollUI.disableAuto();nativeRollOwned=false end
+        rollRuntime.mode="Paused: outside Christmas RNG"
         return 1
     end
     local native=api.nativeRollUI
@@ -447,6 +455,75 @@ local function rollStep(api)
         nextRoll=clock()+math.min(5,math.max(0.1,cooldown*0.25)*2^(rollFailureStreak-1))
     end
     return math.min(0.1,math.max(0.01,nextRoll-clock()))
+end
+-- [RNG-MINI-GAME] Enter("ride") owns countdown, launch and the return trip.
+-- Do not press Launch/Hold here: during a raid those inputs trigger a boost.
+local miniGameApi
+local function restoreMiniGameRoll(api)
+    if not miniGame.nativePaused then return end
+    miniGame.nativePaused=false
+    if releaseRollOwner then releaseRollOwner();return end
+    if api.instance.GetInstanceID()=="ChristmasRng"and input.resumeNativeRoll~=false then
+        api.nativeRollUI.enableAuto(api.eggs.ChristmasRng)
+        api.nativeRollUI.enableHiddenRolls()
+    end
+end
+local function miniGameDependencies()
+    if miniGameApi then return miniGameApi end
+    if input.miniGameApi then miniGameApi=input.miniGameApi;return miniGameApi end
+    local lib:any=game:GetService("ReplicatedStorage"):FindFirstChild("Library")
+    local function use(module:any):any return require(module)end
+    miniGameApi={deck=use(lib.Client.ChristmasRngCmds.SledDeck),raid=use(lib.Client.NightSledCmds.Raid)}
+    return miniGameApi
+end
+local function miniGameStep(api)
+    local feature=features.EventAutoPlayMiniGame
+    local id=api.instance.GetInstanceID()
+    if id=="NightSled"then
+        if not miniGame.inside then miniGame.joined+=1 end
+        miniGame.inside=true;miniGame.entering=false;miniGame.entryAt=nil;miniGame.nativePaused=false
+        local native=miniGameDependencies()
+        feature.status=native.raid.Active()and "In round; waiting"or "Waiting for native launch/return"
+        return 0.5
+    end
+    if miniGame.inside then
+        miniGame.inside=false;miniGame.entering=false;miniGame.entryAt=nil;miniGame.completed+=1
+        miniGame.retryAt=clock()+3
+    end
+    if id~="ChristmasRng"then feature.status="Waiting: Christmas RNG";return 1 end
+    if not miniGamePriority()then
+        restoreMiniGameRoll(api)
+        miniGame.entering=false;miniGame.entryAt=nil;feature.status="Waiting: Auto Move off";return 0.5
+    end
+    if miniGame.entering and miniGame.entryAt then
+        if clock()-miniGame.entryAt<30 then feature.status="Entering Night Sled";return 0.5 end
+        miniGame.entering=false;miniGame.retryAt=clock()+10
+        feature.status="Entry timed out; retrying later";return 1
+    end
+    if clock()<miniGame.retryAt then feature.status="Waiting for next entry";return 0.5 end
+    if not api.instance.DoesMeetRequirement("NightSled")then
+        miniGame.retryAt=clock()+10;feature.status="Night Sled locked";return 1
+    end
+    -- A waiting roll is not a sent entry. Keep checking its native lock.
+    if not miniGame.entering then
+        if releaseRollOwner then releaseRollOwner()end
+        api.nativeRollUI.disableAuto()
+        miniGame.nativePaused=true;miniGame.entering=true
+    end
+    if pendingRoll or ownRollEvent or nativeRollBusy(api.roll)or api.roll.IsRevealing()
+        or api.roll.IsRollingHidden()or api.roll.IsStoppingHiddenRoll()then
+        feature.status="Waiting for current roll";return 0.1
+    end
+    local native=miniGameDependencies()
+    if api.instance.IsBusy()or native.deck.Holding()then
+        feature.status="Waiting for native travel";return 0.5
+    end
+    if native.deck.Enter("ride")then
+        miniGame.entryAt=clock();feature.status="Entering Night Sled"
+    else
+        miniGame.entering=false;miniGame.retryAt=clock()+3;feature.status="Entry busy; retrying later"
+    end
+    return 0.5
 end
 -- [RNG-UPGRADE] Chỉ nút có prerequisite, chưa sở hữu và đủ tiền; rẻ trước, mỗi lần một nút.
 local progressZones
@@ -526,6 +603,17 @@ features.EventAutoRoll={default=false,duy=function(on)
     end
 end}
 features.EventAutoRoll.metrics=rollRuntime
+features.EventAutoPlayMiniGame={default=false,duy=function(on)
+    if not on then
+        if miniGame.nativePaused then restoreMiniGameRoll(eventDependencies())end
+        miniGame.entering=false;miniGame.entryAt=nil;miniGame.inside=false
+        features.EventAutoPlayMiniGame.status="Off; current round continues"
+    elseif not enabled.EventAutoPlayMiniGame then
+        miniGame.retryAt=0
+        if navigation then navigation.cancel();table.clear(navigation.requests)end
+    end
+    setEventToggle("EventAutoPlayMiniGame",on,miniGameStep)
+end}
 features.EventAutoUpgrade={default=false,duy=function(on)setEventToggle("EventAutoUpgrade",on,upgradeStep)end}
 
 -- [RNG-AUTOMATION] Configuration is applied before toggles through the UI registry.
@@ -1107,7 +1195,7 @@ local function createNavigation(a)
     local pathfinding=game:GetService("PathfindingService")
     local run=game:GetService("RunService")
     local random=Random.new()
-    local nav={requests={},routes={},epoch=0,worker=nil,lastTask=clock(),lootVisit={},visitSerial=0}
+    local nav={requests={},routes={},epoch=0,worker=nil,lastTask=clock(),lootVisit={},visitSerial=0,miniPaused=false}
     function nav.observeVisit(model,zone,run)
         if not zone then nav.visit=nil;return nil end
         local visit=nav.visit
@@ -1555,6 +1643,7 @@ local function createNavigation(a)
         return distance(root.Position,request.position)<=request.radius
     end
     function nav.request(position,owner,radius,zone)
+        if miniGamePriority()then return false end
         if director.movementEnabled==false then return false end
         local work=maintenanceOwner and maintenanceOwner(a)
         if work and owner~=work then return false end
@@ -1579,6 +1668,7 @@ local function createNavigation(a)
         nav.worker=task.defer(function()
             while not stopped do
                 local ok,problem=pcall(function()
+                    if miniGamePriority()then director.status="Auto Play Mini Game";return end
                     if director.movementEnabled==false then director.status="Auto Move off";return end
                     if not inEvent(a) then director.fast=false;director.boosting=false;return end
                     local selected=nav.selectZone()
@@ -1692,6 +1782,13 @@ local function createNavigation(a)
         -- Monitor independently so an active route can be preempted at once.
         nav.monitor=task.defer(function()
             while not stopped do
+                if miniGamePriority()then
+                    if not nav.miniPaused then nav.cancel();nav.requests={};nav.leaseUntil=nil end
+                    nav.miniPaused=true;director.zone=nil;director.fast=false;director.boosting=false
+                    features.SyncBoostRoll(false)
+                    task.wait(0.2);continue
+                end
+                nav.miniPaused=false
                 local ok,selected=pcall(nav.selectZone)
                 local work=maintenanceOwner and maintenanceOwner(a)
                 if nav.workOwner~=work then
@@ -2277,6 +2374,7 @@ for flag,step in pairs({EventAutoOpenZone=openZoneStep,EventAutoCraftPotion=craf
             lootZone=2
         end
         setEventToggle(flag,on,function()
+            if miniGamePriority()then features[flag].status="Waiting: mini game";return 0.5 end
             local a=automationDependencies()
             local work=maintenanceOwner(a)
             local consumable=flag=="EventAutoUsePotion"or flag=="EventAutoUseDice"
@@ -2310,6 +2408,7 @@ for flag,step in pairs({EventAutoOpenZone=openZoneStep,EventAutoCraftPotion=craf
     end}
 end
 function features.Stop()
+    if miniGame.nativePaused and eventApi then restoreMiniGameRoll(eventApi)end
     stopped=true
     cancelStationSelection()
     director.fast=false
