@@ -187,8 +187,10 @@ features.ZoneDirector=director
 local navigation -- Created lazily, so loading this module never starts a worker.
 local miniGame={entering=false,nativePaused=false,retryAt=0,joined=0,completed=0}
 features.MiniGame=miniGame
+local evilSanta={priority=false,entering=false,retryAt=0,joined=0,completed=0,taps=0}
+features.EvilSanta=evilSanta
 local function miniGamePriority()
-    return enabled.EventAutoPlayMiniGame==true and director.movementEnabled~=false
+    return (enabled.EventAutoPlayMiniGame==true or evilSanta.priority)and director.movementEnabled~=false
 end
 local function speedZoneActive()
     if readBoostZone then return readBoostZone()==2 end
@@ -405,7 +407,7 @@ end
 local function rollStep(api)
     finishPendingRoll(api)
     -- Let the last native request finish before handing over to SledDeck.
-    if miniGame.entering then rollRuntime.mode="Waiting: mini game entry";return 0.1 end
+    if miniGame.entering or evilSanta.entering then rollRuntime.mode="Waiting: event entry";return 0.1 end
     if api.instance.GetInstanceID()~="ChristmasRng" then
         if releaseRollOwner then releaseRollOwner()end
         if nativeRollOwned then api.nativeRollUI.disableAuto();nativeRollOwned=false end
@@ -478,6 +480,7 @@ local function miniGameDependencies()
 end
 local function miniGameStep(api)
     local feature=features.EventAutoPlayMiniGame
+    if evilSanta.priority then feature.status="Waiting: Evil Santa";return 0.5 end
     local id=api.instance.GetInstanceID()
     if id=="NightSled"then
         if not miniGame.inside then miniGame.joined+=1 end
@@ -525,6 +528,183 @@ local function miniGameStep(api)
     end
     return 0.5
 end
+-- [EVIL-SANTA] Native boss entry, ordinary walking and native pet/tap selection.
+local santaApi
+local function santaDependencies()
+    if santaApi then return santaApi end
+    if input.santaApi then santaApi=input.santaApi;return santaApi end
+    local lib:any=game:GetService("ReplicatedStorage").Library
+    local function use(m:any):any return require(m)end
+    local front=use(lib.Client.BreakableFrontend)
+    local scripts=eventDependencies().player.PlayerScripts:FindFirstChild("Scripts")
+    local gameScripts=scripts and scripts:FindFirstChild("Game")
+    local hoverScript=gameScripts and gameScripts:FindFirstChild("Hoverboard Manager")
+    santaApi={boss=use(lib.Client.NightSledCmds.Boss),run=use(lib.Client.NightSledCmds.Run),
+        raid=use(lib.Client.NightSledCmds.Raid),ride=use(lib.Client.NightSledCmds.Ride),
+        deck=use(lib.Client.ChristmasRngCmds.SledDeck),gate=use(lib.Client.ChristmasRngCmds.BossGate),
+        world=use(lib.Types.NightSled.World),front=front,
+        hover=use(lib.Client.HoverboardCmds),hoverManager=hoverScript and getsenv(hoverScript),
+        pathfinding=game:GetService("PathfindingService"),tap=getfenv(front.Get).forceClickBreakable,
+        sendPet=getfenv(front.Get).tryToSendPetToBreakable}
+    return santaApi
+end
+local function stopSantaWalk()
+    local walk=evilSanta.walk
+    evilSanta.walk=nil
+    if walk and walk.hum and walk.hum.Parent then walk.hum:MoveTo(walk.root.Position)end
+end
+local function restoreSantaAuto()
+    if santaApi and evilSanta.restoreAuto~=nil then
+        local restore=evilSanta.restoreAuto;evilSanta.restoreAuto=nil
+        if restore and not santaApi.run.Auto()then santaApi.run.SetAuto(true)end
+    end
+end
+local function restoreSantaRoll(api)
+    if not evilSanta.nativePaused then return end
+    evilSanta.nativePaused=false
+    if releaseRollOwner then releaseRollOwner();return end
+    if api.instance.GetInstanceID()=="ChristmasRng"and input.resumeNativeRoll~=false then
+        api.nativeRollUI.enableAuto(api.eggs.ChristmasRng)
+        api.nativeRollUI.enableHiddenRolls()
+    end
+end
+local function santaWalk(a,api,position)
+    local character=api.player.Character
+    local root=character and character:FindFirstChild("HumanoidRootPart")
+    local hum=character and character:FindFirstChildOfClass("Humanoid")
+    if not root or not hum or hum.Health<=0 then stopSantaWalk();return false end
+    if (root.Position-position).Magnitude<=5 then stopSantaWalk();return true end
+    if a.hover.IsEquipped(api.player)then
+        if a.hoverManager then a.hoverManager.Unequip(api.player)end
+        return false
+    end
+    local walk=evilSanta.walk
+    if not walk or walk.root~=root or (walk.goal-position).Magnitude>4 then
+        stopSantaWalk()
+        local path=a.pathfinding:CreatePath({AgentRadius=2,AgentHeight=5,AgentCanJump=true,WaypointSpacing=6})
+        path:ComputeAsync(root.Position-Vector3.new(0,hum.HipHeight+root.Size.Y/2,0),position)
+        if stopped or not enabled.EventAutoEvilSanta or director.movementEnabled==false then return false end
+        if path.Status~=Enum.PathStatus.Success then return false end
+        walk={root=root,hum=hum,goal=position,points=path:GetWaypoints(),index=2,anchor=root.Position,at=clock()}
+        evilSanta.walk=walk
+    end
+    if (root.Position-walk.anchor).Magnitude>3 then walk.anchor=root.Position;walk.at=clock()end
+    if clock()-walk.at>8 then stopSantaWalk();return false end -- Replan; never write character CFrame.
+    local point=walk.points[walk.index]
+    if point and (root.Position-point.Position).Magnitude<=math.max(4,hum.HipHeight+2)then
+        walk.index+=1;point=walk.points[walk.index]
+    end
+    if point and (walk.issued~=walk.index or clock()-(walk.issuedAt or 0)>2)then
+        if point.Action==Enum.PathWaypointAction.Jump then hum.Jump=true end
+        hum:MoveTo(point.Position);walk.issued=walk.index;walk.issuedAt=clock()
+    elseif not point then stopSantaWalk()end
+    return false
+end
+local function santaStep(api)
+    local feature=features.EventAutoEvilSanta
+    if director.movementEnabled==false then
+        evilSanta.priority=false;evilSanta.entering=false;evilSanta.entryAt=nil
+        stopSantaWalk();restoreSantaAuto();restoreSantaRoll(api)
+        feature.status="Waiting: Auto Move off";return 0.5
+    end
+    local a=santaDependencies()
+    local id=api.instance.GetInstanceID()
+    if evilSanta.entering and evilSanta.entryAt then
+        if evilSanta.returning and id=="ChristmasRng"then
+            evilSanta.entering=false;evilSanta.entryAt=nil;evilSanta.returning=false
+        elseif id=="NightSled"and a.deck.Intent()=="boss"then
+            evilSanta.entering=false;evilSanta.entryAt=nil;evilSanta.returning=false;evilSanta.joined+=1
+        elseif clock()-evilSanta.entryAt<30 then feature.status="Waiting for native travel";return 0.5
+        else evilSanta.entering=false;evilSanta.entryAt=nil;evilSanta.returning=false;evilSanta.retryAt=clock()+10 end
+    end
+    local target
+    if id=="NightSled"then
+        for _,candidate in pairs(a.front.AllByInstanceAndClass("Chest"))do
+            if candidate.clientAttributes and candidate.clientAttributes.NightSledBoss==true
+                and not candidate.isDeleted and(candidate.health or 1)>0 and candidate.model and candidate.model.Parent then
+                target=candidate;break
+            end
+        end
+    end
+    local available=id=="ChristmasRng"and a.gate.IsOpen()
+        or id=="NightSled"and(target~=nil or a.boss.Active()or a.boss.Landing()~=nil)
+    local inBoss=id=="NightSled"and a.deck.Intent()=="boss"
+    evilSanta.priority=available or inBoss or evilSanta.returning==true
+    if not evilSanta.priority then
+        stopSantaWalk();restoreSantaAuto();restoreSantaRoll(api)
+        feature.status="Waiting for Evil Santa";return 0.5
+    end
+    if navigation then navigation.cancel();table.clear(navigation.requests)end
+    if clock()<evilSanta.retryAt then feature.status="Waiting to retry";return 0.5 end
+    if id=="NightSled"then
+        if evilSanta.restoreAuto==nil then
+            evilSanta.restoreAuto=a.run.Auto()==true
+            if evilSanta.restoreAuto then a.run.SetAuto(false)end
+        end
+        if a.raid.Active()or a.ride.Playing()or a.run.Launching()then
+            stopSantaWalk();feature.status="Waiting for current sled round";return 0.5
+        end
+        local current=api.instance.Get()
+        local floor=current and a.world.BossFloor(current.model)
+        local character=api.player.Character
+        local root=character and character:FindFirstChild("HumanoidRootPart")
+        if not floor or not root then feature.status="Waiting for arena";return 0.5 end
+        local delta=root.Position-floor.Position
+        if delta.Magnitude>170 then
+            -- The arena is a separate platform: use the game's return + boss gate entry.
+            if not evilSanta.returning and not api.instance.IsBusy()then
+                stopSantaWalk();evilSanta.returning=true;evilSanta.entering=true;evilSanta.entryAt=clock()
+                a.deck.Return();feature.status="Returning to Evil Santa gate"
+            end
+            return 0.5
+        end
+        evilSanta.returning=false
+        if target then
+            evilSanta.target=target.uid
+            local flat=Vector3.new(delta.X,0,delta.Z)
+            local direction=flat.Magnitude>1 and flat.Unit or Vector3.new(0,0,1)
+            if delta.Magnitude>35 then
+                santaWalk(a,api,floor.Position+direction*25)
+                feature.status="Walking to Evil Santa";return 0.2
+            end
+            stopSantaWalk()
+            assert(type(a.tap)=="function","Native Evil Santa interaction unavailable")
+            if not target.disableDamage and not(target.dir and target.dir.NoTapping)then
+                a.tap(target.uid,true);evilSanta.taps+=1
+            elseif not target.disableDamage and type(a.sendPet)=="function"then
+                a.sendPet(target.uid)
+            end
+            feature.status="Fighting Evil Santa";return 0.15
+        end
+        stopSantaWalk()
+        if evilSanta.target then evilSanta.completed+=1;evilSanta.target=nil end
+        feature.status=inBoss and "Waiting for native loot/return"or "Waiting for Evil Santa to land"
+        return 0.5
+    end
+    if id=="ChristmasRng"then
+        evilSanta.returning=false
+        if not a.gate.IsOpen()then
+            evilSanta.priority=false;evilSanta.entering=false;evilSanta.entryAt=nil
+            restoreSantaAuto();restoreSantaRoll(api);return 0.5
+        end
+        if not api.instance.DoesMeetRequirement("NightSled")then feature.status="Night Sled locked";return 2 end
+        if not evilSanta.entering then
+            if releaseRollOwner then releaseRollOwner()end
+            api.nativeRollUI.disableAuto();evilSanta.nativePaused=true;evilSanta.entering=true
+        end
+        if pendingRoll or ownRollEvent or nativeRollBusy(api.roll)or api.roll.IsRevealing()
+            or api.roll.IsRollingHidden()or api.roll.IsStoppingHiddenRoll()then
+            feature.status="Waiting for current roll";return 0.1
+        end
+        if api.instance.IsBusy()or a.deck.Holding()then feature.status="Waiting for native travel";return 0.5 end
+        if a.deck.Enter("boss",nil,a.gate.IsDark())then
+            evilSanta.entryAt=clock();feature.status="Entering Evil Santa arena"
+        else evilSanta.entering=false;evilSanta.retryAt=clock()+3 end
+        return 0.5
+    end
+    feature.status="Waiting: Christmas RNG / Night Sled";return 1
+end
+-- [EVIL-SANTA-END]
 -- [RNG-UPGRADE] Chỉ nút có prerequisite, chưa sở hữu và đủ tiền; rẻ trước, mỗi lần một nút.
 local progressZones
 local function progression(api,zones)
@@ -615,6 +795,14 @@ features.EventAutoPlayMiniGame={default=false,duy=function(on)
     setEventToggle("EventAutoPlayMiniGame",on,miniGameStep)
 end}
 features.EventAutoUpgrade={default=false,duy=function(on)setEventToggle("EventAutoUpgrade",on,upgradeStep)end}
+features.EventAutoEvilSanta={default=false,duy=function(on)
+    if not on then
+        evilSanta.priority=false;evilSanta.entering=false;evilSanta.entryAt=nil;evilSanta.returning=false
+        stopSantaWalk();restoreSantaAuto()
+        if eventApi then restoreSantaRoll(eventApi)end
+    else evilSanta.retryAt=0 end
+    setEventToggle("EventAutoEvilSanta",on,santaStep)
+end}
 
 -- [RNG-AUTOMATION] Configuration is applied before toggles through the UI registry.
 local automation={craftPotions={},usePotions={},useDice={},diceTable={}}
@@ -2408,6 +2596,8 @@ for flag,step in pairs({EventAutoOpenZone=openZoneStep,EventAutoCraftPotion=craf
     end}
 end
 function features.Stop()
+    stopSantaWalk();restoreSantaAuto()
+    if eventApi then restoreSantaRoll(eventApi)end
     if miniGame.nativePaused and eventApi then restoreMiniGameRoll(eventApi)end
     stopped=true
     cancelStationSelection()

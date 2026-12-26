@@ -1067,6 +1067,7 @@ local eventControls = {
     {id="EventAutoDiceTable",name="Auto Dice Table"},
     {id="EventAutoElfWorkshop",name="Auto Elf Workshop"},
     {id="EventAutoPlayMiniGame",name="Auto Play Mini Game"},
+    {id="EventAutoEvilSanta",name="Auto Evil Santa"},
     {id="EventAutoStation",name="Auto Station"},
     {id="EventAutoCollectStationLoot",name="Auto Collect Station Loot"},
     {id="EventAutoElfToday",name="Auto Elf Today"},
