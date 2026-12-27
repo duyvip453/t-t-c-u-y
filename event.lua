@@ -187,10 +187,14 @@ features.ZoneDirector=director
 local navigation -- Created lazily, so loading this module never starts a worker.
 local miniGame={entering=false,nativePaused=false,retryAt=0,joined=0,completed=0}
 features.MiniGame=miniGame
+local sledUpgrade={priority=false,retryAt=0,purchased=0}
+features.SledUpgrade=sledUpgrade
+local miniGamePlaying,dismissSledSummary
 local evilSanta={priority=false,entering=false,retryAt=0,joined=0,completed=0,taps=0}
 features.EvilSanta=evilSanta
 local function miniGamePriority()
-    return (enabled.EventAutoPlayMiniGame==true or evilSanta.priority)and director.movementEnabled~=false
+    return (enabled.EventAutoPlayMiniGame==true and(miniGame.entering or miniGame.inside)and not sledUpgrade.priority
+        or evilSanta.priority)and director.movementEnabled~=false
 end
 local function speedZoneActive()
     if readBoostZone then return readBoostZone()==2 end
@@ -429,7 +433,6 @@ local function rollStep(api)
     local native=api.nativeRollUI
     if nativeRollOwned then native.disableAuto();nativeRollOwned=false end
     rollRuntime.mode="Fast roll"
-    if useSpeedDice then useSpeedDice() end
     if not prepareFastRoll(api)then return 0.05 end
     if api.instance.GetInstanceID()~="ChristmasRng"then return 0.1 end
     local roll=api.roll
@@ -488,18 +491,89 @@ local function miniGameDependencies()
     if input.miniGameApi then miniGameApi=input.miniGameApi;return miniGameApi end
     local lib:any=game:GetService("ReplicatedStorage"):FindFirstChild("Library")
     local function use(module:any):any return require(module)end
-    miniGameApi={deck=use(lib.Client.ChristmasRngCmds.SledDeck),raid=use(lib.Client.NightSledCmds.Raid)}
+    miniGameApi={deck=use(lib.Client.ChristmasRngCmds.SledDeck),raid=use(lib.Client.NightSledCmds.Raid),
+        night=use(lib.Client.ChristmasRngCmds.SledNight),tabs=use(lib.Client.TabController),
+        run=use(lib.Client.NightSledCmds.Run),shop=use(lib.Client.ChristmasRngCmds.SledShop)}
     return miniGameApi
+end
+miniGamePlaying=function()
+    return not stopped and eventDependencies().instance.GetInstanceID()=="NightSled"
+        and miniGameDependencies().raid.Active()==true
+end
+dismissSledSummary=function()
+    local tabs=miniGameDependencies().tabs
+    if tabs and tabs.Get()=="NightSledSummary"then
+        -- Same handler as the native Okay button; releases HoldEggReveals too.
+        tabs.CloseTab()
+        miniGame.summariesClosed=(miniGame.summariesClosed or 0)+1
+        return true
+    end
+    local tab=tabs and tabs.Get()
+    local name=type(tab)=="string"and tab:lower()or ""
+    local informational=tab=="Message"or name:find("notification",1,true)or name:find("notice",1,true)or name:find("alert",1,true)
+    if informational and clock()>=(miniGame.nextDialogAt or 0)then
+        miniGame.nextDialogAt=clock()+0.5
+        local player=eventDependencies().player
+        local root=player and player.PlayerGui:FindFirstChild(tab,true)
+        local function caption(button)
+            local label=button:IsA("TextButton")and button or button:FindFirstChildWhichIsA("TextLabel",true)
+            return tostring(label and label.Text or button.Name):gsub("<[^>]*>",""):lower():gsub("[^%w]","")
+        end
+        -- Acknowledge information, or cancel a choice. Never approve a purchase/delete prompt.
+        local choices={ok=true,okay=true,close=true,continue=true,gotit=true,x=true,cancel=true,no=true}
+        local clicked=root and nativeButton and nativeButton(root,function(button)return choices[caption(button)]==true end)
+        if not clicked and tabs.Get()==tab then tabs.CloseTab()end
+        if tabs.Get()~=tab then miniGame.dialogsClosed=(miniGame.dialogsClosed or 0)+1 end
+        return true
+    end
+    return false
+end
+local function dismissOwnedMachineTab()
+    local tabs=miniGameDependencies().tabs
+    if navigation and navigation.machineTab and tabs and tabs.Get()==navigation.machineTab then
+        tabs.CloseTab();navigation.machineTab=nil;navigation.machineOwner=nil
+        return true
+    end
+    return false
+end
+local miniGamePercent=100
+features.EventMiniGamePercent={default=100,duy=function(value)
+    local n=tonumber(type(value)=="string"and value:gsub("%%","")or value)
+    assert(n and n==n and n>=0 and n<=100,"Mini game percent must be 0..100")
+    miniGamePercent=n
+end}
+local function sledStateReady(native)
+    if not native.run or native.run.State()then return true end
+    if native.shop and clock()>=(miniGame.nextStateAt or 0)then
+        miniGame.nextStateAt=clock()+3
+        local current=eventDependencies().instance.Get()
+        if current and current:Active()then native.shop.Refresh(current)end
+    end
+    return false
+end
+local function selectMiniGameNight(native)
+    if not native.night then return true end
+    if not sledStateReady(native)then return false end
+    local best=native.night.BestNight()
+    local selected=native.night.Clean(1+(best-1)*miniGamePercent/100,best)
+    native.night.SetNight(selected,best)
+    miniGame.percent=miniGamePercent;miniGame.selectedNight=selected;miniGame.maxNight=best
+    if native.tabs and native.tabs.Get()=="NightSledStart"then native.tabs.CloseTab()end
+    return true
 end
 local function miniGameStep(api)
     local feature=features.EventAutoPlayMiniGame
-    if evilSanta.priority then feature.status="Waiting: Evil Santa";return 0.5 end
+    if dismissSledSummary()then feature.status="Closed end card; continuing";return 0.2 end
     local id=api.instance.GetInstanceID()
+    if evilSanta.priority and not(id=="NightSled"and miniGameDependencies().raid.Active())then
+        feature.status="Waiting: Evil Santa";return 0.5
+    end
     if id=="NightSled"then
         if not miniGame.inside then miniGame.joined+=1 end
         miniGame.inside=true;miniGame.entering=false;miniGame.entryAt=nil
         local native=miniGameDependencies()
         if native.raid.Active()then
+            if useSpeedDice then useSpeedDice()end
             local meter,state=native.raid.BoostMeter()
             if state=="Ready"and meter>=1 and clock()>=(miniGame.nextBoostAt or 0)then
                 miniGame.nextBoostAt=clock()+0.5
@@ -517,8 +591,9 @@ local function miniGameStep(api)
         miniGame.retryAt=clock()+3
     end
     if id~="ChristmasRng"then feature.status="Waiting: Christmas RNG";return 1 end
+    if sledUpgrade.priority then feature.status="Waiting: Sled Upgrades";return 0.5 end
     if not miniGame.entering then restoreMiniGameRoll(api)end
-    if not miniGamePriority()then
+    if director.movementEnabled==false then
         restoreMiniGameRoll(api)
         miniGame.entering=false;miniGame.entryAt=nil;feature.status="Waiting: Auto Move off";return 0.5
     end
@@ -528,9 +603,15 @@ local function miniGameStep(api)
         feature.status="Entry timed out; retrying later";return 1
     end
     if clock()<miniGame.retryAt then feature.status="Waiting for next entry";return 0.5 end
+    if not miniGame.entering and navigation and navigation.workOwner then
+        feature.status="Waiting for machine visit: "..navigation.workOwner;return 0.5
+    end
     if not api.instance.DoesMeetRequirement("NightSled")then
         miniGame.retryAt=clock()+10;feature.status="Night Sled locked";return 1
     end
+    local native=miniGameDependencies()
+    if dismissOwnedMachineTab()then feature.status="Closed machine before mini game";return 0.2 end
+    if not selectMiniGameNight(native)then feature.status="Waiting for sled level data";return 0.5 end
     -- A waiting roll is not a sent entry. Keep checking its native lock.
     if not miniGame.entering then
         if releaseRollOwner then releaseRollOwner()end
@@ -541,7 +622,6 @@ local function miniGameStep(api)
         or api.roll.IsRollingHidden()or api.roll.IsStoppingHiddenRoll()then
         feature.status="Waiting for current roll";return 0.1
     end
-    local native=miniGameDependencies()
     if api.instance.IsBusy()or native.deck.Holding()then
         feature.status="Waiting for native travel";return 0.5
     end
@@ -627,6 +707,7 @@ local function santaWalk(a,api,position)
 end
 local function santaStep(api)
     local feature=features.EventAutoEvilSanta
+    if dismissSledSummary()then feature.status="Closed end card; continuing";return 0.2 end
     if director.movementEnabled==false then
         evilSanta.priority=false;evilSanta.entering=false;evilSanta.entryAt=nil
         stopSantaWalk();restoreSantaAuto();restoreSantaRoll(api)
@@ -713,6 +794,7 @@ local function santaStep(api)
             restoreSantaAuto();restoreSantaRoll(api);return 0.5
         end
         if not api.instance.DoesMeetRequirement("NightSled")then feature.status="Night Sled locked";return 2 end
+        if dismissOwnedMachineTab()then feature.status="Closed machine before Evil Santa";return 0.2 end
         if not evilSanta.entering then
             if releaseRollOwner then releaseRollOwner()end
             api.nativeRollUI.disableAuto();evilSanta.nativePaused=true;evilSanta.entering=true
@@ -829,6 +911,124 @@ features.EventAutoEvilSanta={default=false,duy=function(on)
     setEventToggle("EventAutoEvilSanta",on,santaStep)
 end}
 
+-- [EVENT-VISUALS] Presentation only; currency grants and gameplay instances stay intact.
+local eventEffects
+local function stopEventEffects()
+    local own=eventEffects
+    if not own then return end
+    own.active=false;eventEffects=nil
+    for _,connection in ipairs(own.connections)do connection:Disconnect()end
+    for _,binding in ipairs(own.bindings)do
+        pcall(function()if binding.object[binding.key]==binding.wrapper then binding.object[binding.key]=binding.original end end)
+    end
+    for object,properties in pairs(own.records)do
+        for key,record in pairs(properties)do
+            pcall(function()if object[key]==record.last then object[key]=record.original end end)
+        end
+    end
+    table.clear(own.queue);table.clear(own.scan);table.clear(own.records)
+end
+features.EventReduceEffects={default=true,duy=function(on)
+    stopEventEffects()
+    if not on or stopped then return end
+    local lib:any=game:GetService("ReplicatedStorage").Library
+    local api=input.effectsApi
+    if not api then
+        api={burst=require(lib.Client.CurrencyBurst),guiFX=require(lib.Client.GUIFX),
+            instance=eventDependencies().instance,player=eventDependencies().player,
+            world=workspace,lighting=game:GetService("Lighting"),players=game:GetService("Players")}
+    end
+    local own={active=true,bindings={},connections={},records=setmetatable({},{__mode="k"}),
+        queue={},scan={},suppressed=0,processed=0,failed=0}
+    eventEffects=own;features.EffectsState=own
+    local function scope()
+        local id=api.instance.GetInstanceID()
+        return own.active and(id=="ChristmasRng"or id=="NightSled")
+    end
+    local function bind(object,key,value)
+        if not object or type(object[key])~="function"then return end
+        local original=object[key]
+        local wrapper=function(...)
+            if scope()then own.suppressed+=1;return value end
+            return original(...)
+        end
+        local ok=pcall(function()object[key]=wrapper end)
+        if ok then own.bindings[#own.bindings+1]={object=object,key=key,wrapper=wrapper,original=original}
+        else own.failed+=1 end
+    end
+    for _,name in ipairs({"Orbs","Play"})do bind(api.burst,name,0)end
+    for _,name in ipairs({"Hold","HeldAmount"})do bind(api.burst,name,nil)end
+    bind(api.guiFX and api.guiFX.Confetti,"Play",nil)
+    local invisible=NumberSequence.new(1)
+    local function kind(object)
+        if object:IsA("ParticleEmitter")then return "particle"end
+        if object:IsA("Trail")or object:IsA("Beam")or object:IsA("Highlight")or object:IsA("PostEffect")
+            or object:IsA("Fire")or object:IsA("Smoke")or object:IsA("Sparkles")then return "enabled"end
+        if object.Name=="CurrencyBurstLayer"and object:IsA("ScreenGui")then return "enabled"end
+    end
+    local function set(object,key,value)
+        local ok=pcall(function()
+            local props=own.records[object]
+            if not props then props={};own.records[object]=props end
+            if not props[key]then props[key]={original=object[key]}end
+            object[key]=value;props[key].last=value
+        end)
+        if not ok then own.failed+=1 end
+    end
+    local function process(object)
+        local k=kind(object)
+        if k=="particle"then
+            -- Portal code can read Enabled as readiness; leave that state untouched.
+            set(object,"Rate",0);set(object,"Transparency",invisible)
+        elseif k then set(object,"Enabled",false)end
+        own.processed+=1
+    end
+    local function enqueue(object)
+        if own.active and scope()and kind(object)and #own.queue<2048 then own.queue[#own.queue+1]=object end
+    end
+    for _,root in ipairs({api.world,api.lighting})do
+        own.connections[#own.connections+1]=root.DescendantAdded:Connect(enqueue)
+    end
+    local pg=api.player.PlayerGui
+    own.connections[#own.connections+1]=pg.ChildAdded:Connect(enqueue)
+    function own.Drain()
+        if not own.active then return end
+        local active=scope()
+        if active and not own.inScope then
+            own.scan={api.world,api.lighting}
+            if api.players then
+                for _,player in ipairs(api.players:GetPlayers())do
+                    if player.Character then own.scan[#own.scan+1]=player.Character end
+                end
+            end
+            for _,object in ipairs(pg:GetChildren())do enqueue(object)end
+        elseif not active and own.inScope then
+            for object,properties in pairs(own.records)do
+                for key,record in pairs(properties)do pcall(function()if object[key]==record.last then object[key]=record.original end end)end
+            end
+            table.clear(own.records);table.clear(own.scan);table.clear(own.queue)
+        end
+        own.inScope=active
+        if not active then return end
+        local deadline=clock()+0.001
+        for _=1,64 do
+            local object=table.remove(own.queue)
+            if not object then
+                object=table.remove(own.scan)
+                if object then
+                    local ok,children=pcall(object.GetChildren,object)
+                    if ok then for _,child in ipairs(children)do own.scan[#own.scan+1]=child end end
+                end
+            end
+            if not object then break end
+            pcall(process,object)
+            if clock()>=deadline then break end
+        end
+    end
+    task.defer(function()
+        while own.active and not stopped do own.Drain();task.wait(.05)end
+    end)
+end}
 -- [RNG-AUTOMATION] Configuration is applied before toggles through the UI registry.
 local automation={craftPotions={},usePotions={},useDice={},diceTable={}}
 local maintenance={pending={},initial=true,active=false,potionSeen={}}
@@ -953,21 +1153,8 @@ end
 local function potion(a,rule)
     return a.items.Consumable("ChristmasRng "..rule.id.." Potion"):SetTier(rule.tier)
 end
-local function potionAllowed(a,rule)
-    if rule.tier<3 then return true end
-    if rule.id=="MoreCoins"then
-        return readBoostZone()==3 and a.weather.Strength(a.base.player,"MoreCoins")>=3
-    elseif rule.id=="RollFaster"then
-        return readBoostZone()==2
-    elseif rule.id=="GoldRainbow"then
-        return readBoostZone()==4
-    elseif rule.id=="Shiny"then
-        return readBoostZone()==5
-    end
-    return false
-end
 local function machineBoostZone(a)
-    -- Only speed and coin outrank the requested machine work.
+    -- Weather transitions may schedule a pass; they never interrupt an owned visit.
     for zone=2,3 do
         if a.zoneCmds.IsUnlocked(zone)and a.weather.Active(zone)then return zone end
     end
@@ -1014,15 +1201,16 @@ local function startMachinePass()
     if enabled.EventAutoElfWorkshop then maintenance.pending.elfWorkshop=true end
     maintenance.active=next(maintenance.pending)~=nil
     maintenance.initial=false
+    if not maintenance.active then maintenance.nextPassAt=clock()+60 end
 end
 maintenanceOwner=function(a)
+    if sledUpgrade.priority then return "sledUpgrade"end
     local high=machineBoostZone(a)~=nil
     local highFinished=maintenance.highActive==true and not high
     maintenance.highActive=high
     -- Initial startup may do one pass. Later passes require a speed/coin
     -- episode to end; ingredients arriving by themselves never restart it.
-    if not maintenance.active and not high and (maintenance.initial or highFinished)then startMachinePass()end
-    if high then maintenance.initial=false end
+    if not maintenance.active and(maintenance.initial or highFinished or clock()>=(maintenance.nextPassAt or 0))then startMachinePass()end
     for owner,flag in pairs(machineFlags)do
         if not enabled[flag]then maintenance.pending[owner]=nil end
     end
@@ -1036,10 +1224,10 @@ end
 local function finishMachineWork(a,owner)
     maintenance.pending[owner]=nil
     if maintenance.owner==owner then maintenance.owner=nil end
-    if next(maintenance.pending)==nil then maintenance.active=false;maintenance.initial=false end
+    if next(maintenance.pending)==nil then maintenance.active=false;maintenance.initial=false;maintenance.nextPassAt=clock()+60 end
 end
 function features.GetMachinePassState()
-    return {pending=table.clone(maintenance.pending),potionSeen=table.clone(maintenance.potionSeen),
+    return {pending=table.clone(maintenance.pending),potionSeen=table.clone(maintenance.potionSeen),nextPassAt=maintenance.nextPassAt,
         active=maintenance.active,initial=maintenance.initial,highActive=maintenance.highActive,
         owner=maintenance.owner,craftCursor=craftRuleCursor,diceCursor=diceRuleCursor}
 end
@@ -1053,6 +1241,7 @@ function features.RestoreMachinePassState(value)
     maintenance.active=value.active==true and next(maintenance.pending)~=nil
     maintenance.initial=value.initial==true
     maintenance.highActive=value.highActive==true
+    maintenance.nextPassAt=tonumber(value.nextPassAt)or clock()+60
     maintenance.owner=maintenance.pending[value.owner]and value.owner or nil
     craftRuleCursor=math.clamp(math.floor(tonumber(value.craftCursor)or 1),1,#automation.craftPotions+1)
     diceRuleCursor=math.clamp(math.floor(tonumber(value.diceCursor)or 1),1,#automation.diceTable+1)
@@ -1086,7 +1275,7 @@ features.WorkshopChoice=workshopChoice
 local function workshopStep()
     local a=automationDependencies()
     local feature=(features :: any).EventAutoElfWorkshop
-    if not inEvent(a)or director.movementEnabled==false or machineBoostZone(a)then return 0.5 end
+    if not inEvent(a)or director.movementEnabled==false then return 0.5 end
     if clock()<workshop.retryAt then return 0.25 end
     local lib:any=game:GetService("ReplicatedStorage"):FindFirstChild("Library")
     local native=input.workshopApi or require(lib.Client.ChristmasRngCmds.Rooms)
@@ -1151,7 +1340,7 @@ local function workshopStep()
             status("Waiting for Workshop door confirmation")
             return 0.5
         end
-        if not enabled.EventAutoElfWorkshop or machineBoostZone(a)or director.movementEnabled==false then return 0.5 end
+        if not enabled.EventAutoElfWorkshop or director.movementEnabled==false then return 0.5 end
         workshop.openPending=true
         local ok,accepted,reason=pcall(native.Enter,"Workshop")
         workshop.retryAt=clock()+1.2
@@ -1172,7 +1361,7 @@ local function workshopStep()
     offers=held and held.Offers
     local slot=workshopChoice(offers,a.chestTypes,a.items)
     if not slot then status("Waiting for valid Workshop offers");return 2 end
-    if not enabled.EventAutoElfWorkshop or director.movementEnabled==false or machineBoostZone(a)then return 0.5 end
+    if not enabled.EventAutoElfWorkshop or director.movementEnabled==false then return 0.5 end
     local packet=offers[slot].Item
     workshop.selected=a.items.From(packet.class,table.clone(packet.data)):GetId()
     workshop.phase="claimPending";workshop.pendingAt=clock()
@@ -1205,9 +1394,9 @@ end
 local potionRetryAt={}
 local function usePotionStep()
     local a=automationDependencies()
-    if not inEvent(a) then return 2 end
+    if stopped or not a.save.Get()then return 1 end
     for _,rule in ipairs(automation.usePotions) do
-        if rule.enabled~=false and potionAllowed(a,rule) then
+        if rule.enabled~=false then
             local item=potion(a,rule)
             local effect="ChristmasRng "..rule.id.." Potion"
             local key=effect..":"..rule.tier
@@ -1235,9 +1424,10 @@ local function usePotionStep()
 end
 local function useDiceStep()
     local a=automationDependencies()
-    if not inEvent(a) then return 2 end
+    local playing=miniGamePlaying()
+    if not inEvent(a)and not playing then return 2 end
     for _,rule in ipairs(automation.useDice) do
-        if rule.enabled~=false and (rule.id~="Fire Dice V3" or speedZoneActive()) then
+        if rule.enabled~=false and(rule.id=="Fire Dice V3"and playing or rule.id~="Fire Dice V3"and inEvent(a))then
             local standard=a.diceTypes.ItemInfo.Standard[rule.id]
             local mega=a.diceTypes.ItemInfo.Mega[rule.id]
             local remaining=standard and a.dice.GetTimerForStandardIndex(standard.Order)
@@ -1257,8 +1447,6 @@ local function diceTableStep()
     local a=automationDependencies()
     if not inEvent(a) then return 2 end
     if director.movementEnabled==false then return 0.5 end
-    local boost=machineBoostZone(a)
-    if boost then features.EventAutoDiceTable.status="Waiting: boost zone "..boost;return 0.5 end
     features.EventAutoDiceTable.status=#automation.diceTable==0 and "No dice recipes configured"or "Checking recipes"
     for ruleIndex=diceRuleCursor,#automation.diceTable do
         local rule=automation.diceTable[ruleIndex]
@@ -1279,7 +1467,7 @@ local function diceTableStep()
             end
             if n>=1 then
                 if not atMachine("ChristmasRngDiceTable","diceTable")then return 0.5 end
-                if machineBoostZone(a)or director.movementEnabled==false then return 0.5 end
+                if director.movementEnabled==false then return 0.5 end
                 require(game:GetService("ReplicatedStorage").Library.Client.ChristmasRngCmds.DiceTable).Craft(rule.id,n)
                 diceRuleCursor=ruleIndex+1
                 return 2
@@ -1314,8 +1502,6 @@ local function craftPotionStep()
     local a=automationDependencies()
     if not inEvent(a) then return 2 end
     if director.movementEnabled==false then return 0.5 end
-    local boost=machineBoostZone(a)
-    if boost then features.EventAutoCraftPotion.status="Waiting: boost zone "..boost;return 0.5 end
     features.EventAutoCraftPotion.status=#automation.craftPotions==0 and "No potion recipes configured"or "Checking recipes"
     local definition=a.directory.HalloweenCraftingMachines.ChristmasRngPotions
     if #automation.craftPotions==0 then return 5 end
@@ -1329,7 +1515,7 @@ local function craftPotionStep()
         return 3
     end
     local queue=a.network.Invoke("HalloweenCraftingMachine_GetQueue")
-    if not enabled.EventAutoCraftPotion or not inEvent(a) or machineBoostZone(a)or director.movementEnabled==false then return 2 end
+    if not enabled.EventAutoCraftPotion or not inEvent(a)or director.movementEnabled==false then return 2 end
     if type(queue)~="table" then return 3 end
     local queued={}
     for _,entry in ipairs(queue)do
@@ -1364,7 +1550,7 @@ local function craftPotionStep()
                         local selected=nativeButton(gui,function(button)return button:GetAttribute("RecipeButton")==true and button.Name==tostring(index)end)
                         if not selected then features.EventAutoCraftPotion.status="Waiting for potion recipe button";return 0.5 end
                         task.wait(0.15)
-                        if machineBoostZone(a)or director.movementEnabled==false or not enabled.EventAutoCraftPotion then return 0.5 end
+                        if director.movementEnabled==false or not enabled.EventAutoCraftPotion then return 0.5 end
                         if not entry then buttonName=native.batchUnits(definition,recipe)>1 and "OkMax"or "OkOne"end
                         local submitted=nativeButton(gui,function(button)return button.Name==buttonName end)
                         if not submitted then features.EventAutoCraftPotion.status="Waiting for "..buttonName;return 0.5 end
@@ -1502,7 +1688,10 @@ local function createNavigation(a)
     local ranks={[2]=3,[3]=2,[4]=1,[5]=1}
     function nav.selectZone()
         if director.movementEnabled==false then return nil end
+        if sledUpgrade.priority then return nil end
         local work=maintenanceOwner and maintenanceOwner(a)
+        if work then return nil end
+        if enabled.EventAutoBreakChest and features.HasActiveChest and features.HasActiveChest()then return nil end
         local selected=director.zone
         local best=selected and a.zoneCmds.IsUnlocked(selected) and weather.Active(selected) and selected or nil
         if best and best>=4 and work then best=nil end
@@ -1756,7 +1945,7 @@ local function createNavigation(a)
         local lockedZone=director.zone==request.zone and weather.Active(request.zone)
             and world.Inside(instance.model,request.zone,root.Position)and request.zone or nil
         if lockedZone and clock()<(nav.boostRetryAt or 0)then return false end
-        local precise=lockedZone~=nil or request.owner=="boostLoot"or request.owner=="stationLoot"
+        local precise=lockedZone~=nil or request.owner=="boostLoot"or request.owner=="stationLoot"or request.owner=="chest"
             or request.owner=="elfWorkshop"and workshop.phase~="approach"
         boardFor(precise and 0 or distance(root.Position,goal))
         if request.radius>4 then
@@ -1866,7 +2055,7 @@ local function createNavigation(a)
         zone=zone or zoneFor(instance.model,position)
         if director.zone and (zone~=director.zone or owner~="stationLoot" and owner~="chest") then return false end
         if currentZone(instance.model,root.Position)==zone and distance(root.Position,position)<=(radius or 7)
-            and (owner=="chest"or math.abs(root.Position.Y-position.Y)<9) then
+            and math.abs(root.Position.Y-position.Y)<9 then
             nav.requests[owner]=nil;nav.lastTask=clock()
             nav.leaseOwner,nav.leaseUntil=owner,clock()+1.5
             return true
@@ -2068,7 +2257,7 @@ end
 local nextMachineOpen={}
 atMachine=function(name,owner)
     local a=automationDependencies()
-    if director.movementEnabled==false or machineBoostZone(a)then return false end
+    if director.movementEnabled==false then return false end
     local instance=a.base.instance.Get()
     local machine
     for _,candidate in ipairs(a.machines.GetAll(name))do
@@ -2161,7 +2350,7 @@ useInventoryDice=function(a,id)
 end
 local nextIceAttempt=0
 useSpeedDice=function()
-    if not enabled.EventAutoUseDice or not speedZoneActive() or clock()<nextIceAttempt then return end
+    if not enabled.EventAutoUseDice or not miniGamePlaying()or clock()<nextIceAttempt then return end
     nextIceAttempt=clock()+2
     local a=automationDependencies()
     local id="Fire Dice V3"
@@ -2175,10 +2364,135 @@ useSpeedDice=function()
         end
     end
     if not configured then return end
-    if a.buffs.GetTimer(id)<=1 and amount(a,a.items.Misc(id))>keep and speedZoneActive() then
+    if a.buffs.GetTimer(id)<=1 and amount(a,a.items.Misc(id))>keep and miniGamePlaying()then
         useInventoryDice(a,id)
     end
 end
+-- [RNG-SLED-UPGRADES] Walk to the native deck pad; use its original purchase buttons.
+local sledUpgradeApi
+local function sledUpgradeDependencies()
+    if sledUpgradeApi then return sledUpgradeApi end
+    if input.sledUpgradeApi then sledUpgradeApi=input.sledUpgradeApi;return sledUpgradeApi end
+    local lib:any=game:GetService("ReplicatedStorage").Library
+    local function use(m:any):any return require(m)end
+    sledUpgradeApi={tracks=use(lib.Util.NightSledUpgrades),upgrades=use(lib.Client.EventUpgradeCmds),
+        directory=use(lib.Directory.EventUpgrades),raid=use(lib.Util.NightSledRaid),
+        run=use(lib.Client.NightSledCmds.Run),pieces=use(lib.Types.NightSled.DeckPieces),
+        tabs=use(lib.Client.TabController),ride=use(lib.Client.NightSledCmds.Ride)}
+    return sledUpgradeApi
+end
+local function sledUpgradeChoice(a)
+    local state=a.run.State()
+    if not state then return end
+    local best,bestCost,bestTier
+    for _,id in ipairs(a.tracks.Tracks)do
+        local definition=a.directory[id]
+        local tier=definition and a.upgrades.GetTier(definition)
+        if tier and tier<#definition.TierPowers then
+            local required=0
+            if table.find(a.raid.UPGRADES,id)then
+                required=a.raid.UPGRADE_SANTAS[tier+1]or a.raid.UPGRADE_SANTAS[#a.raid.UPGRADE_SANTAS]or 0
+            end
+            local price=a.tracks.Cost(definition,tier+1)
+            local cost=price and price:GetAmount()
+            if (state.Santas or 0)>=required and cost and cost<=price:CountExact()
+                and(not bestCost or cost<bestCost)then best,bestCost,bestTier=definition,cost,tier end
+        end
+    end
+    return best,bestTier
+end
+features.SledUpgradeChoice=sledUpgradeChoice
+local function releaseSledUpgrade()
+    sledUpgrade.priority=false;sledUpgrade.startedAt=nil;sledUpgrade.openWaitAt=nil;sledUpgrade.exitPad=nil
+    if navigation then
+        navigation.requests.sledUpgrade=nil
+        if navigation.leaseOwner=="sledUpgrade"then navigation.leaseUntil=nil end
+        if navigation.activeOwner=="sledUpgrade"then navigation.cancel()end
+    end
+    if sledUpgradeApi then
+        if sledUpgrade.ownTab and sledUpgradeApi.tabs.Get()=="NightSledUpgradeMachine"then sledUpgradeApi.tabs.CloseTab()end
+        if sledUpgrade.restoreAuto~=nil then
+            local restore=sledUpgrade.restoreAuto;sledUpgrade.restoreAuto=nil
+            if restore and not sledUpgradeApi.run.Auto()then sledUpgradeApi.run.SetAuto(true)end
+        end
+    end
+    sledUpgrade.ownTab=nil
+end
+local function sledUpgradeStep(api)
+    local feature=features.EventAutoSledUpgrade
+    if dismissSledSummary()then return 0.2 end
+    if director.movementEnabled==false or evilSanta.priority or miniGame.entering
+        or api.instance.GetInstanceID()~="ChristmasRng"or api.instance.IsBusy()then
+        releaseSledUpgrade();feature.status="Waiting for a free RNG visit";return 0.5
+    end
+    local a=sledUpgradeDependencies()
+    if a.ride.Playing()or a.run.Launching()then releaseSledUpgrade();return 0.5 end
+    if not sledStateReady(miniGameDependencies())then
+        releaseSledUpgrade();feature.status="Waiting for Sled Upgrade data";return 0.5
+    end
+    if sledUpgrade.pending then
+        local pending=sledUpgrade.pending
+        if a.upgrades.GetTier(pending.id)>pending.tier then
+            sledUpgrade.purchased+=1;sledUpgrade.pending=nil
+        elseif clock()-pending.at<10 then feature.status="Waiting for upgrade confirmation";return 0.5
+        else
+            sledUpgrade.pending=nil;sledUpgrade.retryAt=clock()+20;releaseSledUpgrade()
+            feature.status="Upgrade unconfirmed; retrying later";return 1
+        end
+    end
+    if clock()<sledUpgrade.retryAt then return 1 end
+    local choice,tier=sledUpgradeChoice(a)
+    if not choice then
+        releaseSledUpgrade();sledUpgrade.retryAt=clock()+5;feature.status="No affordable unlocked Sled Upgrades";return 1
+    end
+    local tab=a.tabs.Get()
+    if tab and tab~="NightSledUpgradeMachine"then releaseSledUpgrade();feature.status="Waiting for another game tab";return 0.5 end
+    if not sledUpgrade.priority then
+        sledUpgrade.priority=true;sledUpgrade.startedAt=clock()
+        sledUpgrade.restoreAuto=a.run.Auto()==true
+        if sledUpgrade.restoreAuto then a.run.SetAuto(false)end
+    end
+    if clock()-sledUpgrade.startedAt>90 then
+        releaseSledUpgrade();sledUpgrade.retryAt=clock()+20;feature.status="Upgrade visit timed out";return 1
+    end
+    local marker=a.pieces.Find(a.pieces.NAMES.UpgradeSpot)
+    if not marker or not marker:IsDescendantOf(workspace)then feature.status="Waiting for Sled Upgrades pad";return 1 end
+    local cf,size
+    if marker:IsA("BasePart")then cf,size=marker.CFrame,marker.Size else cf,size=marker:GetBoundingBox()end
+    local position=cf.Position+Vector3.new(0,size.Y/2+1,0)
+    if sledUpgrade.exitPad then
+        if approach(automationDependencies(),position+cf.RightVector*(size.X/2+5),"sledUpgrade",2,1)then
+            sledUpgrade.exitPad=nil;sledUpgrade.openWaitAt=nil
+        end
+        return 0.5
+    end
+    if not approach(automationDependencies(),position,"sledUpgrade",3,1)then feature.status="Walking to Sled Upgrades";return 0.5 end
+    if a.tabs.Get()~="NightSledUpgradeMachine"then
+        sledUpgrade.openWaitAt=sledUpgrade.openWaitAt or clock()
+        if clock()-sledUpgrade.openWaitAt>3 then sledUpgrade.exitPad=true end
+        feature.status="Waiting for native upgrade pad";return 0.5
+    end
+    sledUpgrade.ownTab=true
+    if stopped or not enabled.EventAutoSledUpgrade or evilSanta.priority or api.instance.GetInstanceID()~="ChristmasRng"then return 0.5 end
+    -- Recheck the live tier/price/unlock after walking; never spend on a stale choice.
+    choice,tier=sledUpgradeChoice(a)
+    if not choice then releaseSledUpgrade();return 1 end
+    local gui=api.player.PlayerGui:FindFirstChild("_MACHINES")
+    gui=gui and gui:FindFirstChild("NightSledUpgradeMachine")
+    local items=gui and gui:FindFirstChild("Items",true)
+    local row=items and items:FindFirstChild(choice._id)
+    local button=row and row:FindFirstChild("Purchase")
+    if button and nativeButton(row,function(candidate)return candidate==button end)then
+        sledUpgrade.pending={id=choice._id,tier=tier,at=clock()}
+        feature.status="Submitted upgrade: "..choice._id
+    else feature.status="Waiting for native upgrade button"end
+    return 0.5
+end
+features.EventAutoSledUpgrade={default=false,duy=function(on)
+    if not on then releaseSledUpgrade()else sledUpgrade.retryAt=0 end
+    setEventToggle("EventAutoSledUpgrade",on,sledUpgradeStep)
+end}
+-- [RNG-SLED-UPGRADES-END]
 -- [RNG-NATIVE-AUTO-BUY] Maintain the native setting; never submit purchases.
 local nextDiceAutoAttempt=0
 local function buyDiceStep()
@@ -2202,8 +2516,11 @@ features.EventAutoBuyDice={default=false,duy=function(on)
     setEventToggle("EventAutoBuyDice",on,function()return buyDiceStep()end)
 end}
 local chestTargetUid,chestTargetModel,chestInstance
+local chestVisit={}
+features.ChestVisit=chestVisit
 local function clearChestTarget()
     chestTargetUid,chestTargetModel,chestInstance=nil,nil,nil
+    table.clear(chestVisit)
 end
 -- Names/UIDs are not identities: use the current definition, then class + event ownership.
 local function isEventChest(target,a)
@@ -2241,7 +2558,6 @@ end
 local function chestStep()
     local a=automationDependencies()
     if not inEvent(a) then clearChestTarget();return 2 end
-    if not director.zone then clearChestTarget();return 1 end
     local currentInstance=a.base.instance.Get()
     if chestInstance and chestInstance~=currentInstance then clearChestTarget() end
     local things=workspace:FindFirstChild("__THINGS")
@@ -2254,32 +2570,63 @@ local function chestStep()
         chestTargetUid=chestTargetModel:GetAttribute("BreakableUID") or chestTargetUid
     end
     local target=chestTargetUid and a.front.Get(chestTargetUid)
-    local function inSelected(candidate)
-        return isEventChest(candidate,a) and a.chestWorld.Inside(currentInstance.model,director.zone,
-            candidate.position or candidate.model:GetPivot().Position)
+    local function chestZone(candidate)
+        if not isEventChest(candidate,a)then return nil end
+        local position=candidate.position or candidate.model:GetPivot().Position
+        if not director.zone and a.chestWorld.InsideYard(currentInstance.model,position)then return 0 end
+        for zone=1,#a.chestTypes.ZONES do
+            if (zone==1 or a.zoneCmds.IsUnlocked(zone))and(not director.zone or director.zone==zone)
+                and a.chestWorld.Inside(currentInstance.model,zone,position)then return zone end
+        end
     end
-    if chestTargetUid and (not inSelected(target) or target.model~=chestTargetModel) then
+    if chestTargetUid and (not chestZone(target)or target.model~=chestTargetModel)then
         clearChestTarget()
-        target=nil
+        return 0.2 -- Release the old trip before boost/machine selection plans another one.
     end
     if not target then
+    local root=a.base.player.Character and a.base.player.Character:FindFirstChild("HumanoidRootPart")
+    local nearest
     for _,model in ipairs(folder:GetChildren()) do
         local uid=model:GetAttribute("BreakableUID")
         local candidate=uid and a.front.Get(uid)
-        if inSelected(candidate) then
+        local zone=chestZone(candidate)
+        local distance=zone and root and((candidate.position or model:GetPivot().Position)-root.Position).Magnitude or math.huge
+        if zone and(not nearest or distance<nearest)then
+            nearest=distance
             chestTargetUid,chestTargetModel,chestInstance=uid,candidate.model,currentInstance
-            target=candidate
-            break
+            target=candidate;chestVisit.zone=zone
         end
     end
     end
     if target then
         local position=target.position or target.model:GetPivot().Position
         local nav=getNavigation(a)
-        if nav.needsVisitLoot(director.zone)then return 0.5 end
-        local visit=nav.visit
-        -- The director owns the chest stand; tapping never chases a replacement chest.
-        if visit and visit.chestArrivedAt then tapChest(chestTargetUid,false)end
+        local zone=chestZone(target)
+        if chestVisit.interrupted then chestVisit.stationDone=nil;chestVisit.lootAt=nil;chestVisit.interrupted=nil end
+        if zone>=2 and not chestVisit.stationDone then
+            local pad=a.chestWorld.CollectPad(currentInstance.model,zone)
+            local root=a.base.player.Character and a.base.player.Character:FindFirstChild("HumanoidRootPart")
+            local goal=root and nav.boostGoal(currentInstance.model,zone,"loot",root.Position)
+            if not pad or not goal then features.EventAutoBreakChest.status="Waiting for safe station approach";return 0.5 end
+            if not approach(a,goal,"chest",0.9,zone)then return 0.5 end
+            root=a.base.player.Character and a.base.player.Character:FindFirstChild("HumanoidRootPart")
+            if not root or not onStationPad(pad,root.Position,0.15)then return 0.5 end
+            chestVisit.lootAt=chestVisit.lootAt or clock()
+            if clock()-chestVisit.lootAt<0.35 then return 0.2 end
+            chestVisit.stationDone=true;chestVisit.stationVisits=(chestVisit.stationVisits or 0)+1
+        end
+        local root=a.base.player.Character and a.base.player.Character:FindFirstChild("HumanoidRootPart")
+        local goal=zone>=2 and root and nav.boostGoal(currentInstance.model,zone,"chest",root.Position)
+        if not goal and root then
+            local delta=Vector3.new(root.Position.X-position.X,0,root.Position.Z-position.Z)
+            goal=position+(delta.Magnitude>0.1 and delta.Unit or Vector3.new(0,0,1))*12
+        end
+        goal=goal or position
+        if not approach(a,goal,"chest",3,zone)then return 0.5 end
+        local live=a.front.Get(chestTargetUid)
+        if not isEventChest(live,a)or live.model~=chestTargetModel then clearChestTarget();return 0.5 end
+        tapChest(chestTargetUid,false)
+        chestVisit.zone=zone;features.EventAutoBreakChest.status="Walking/tapping chest; station visited"
         return 0.5
     end
     return 2
@@ -2587,7 +2934,10 @@ for flag,step in pairs({EventAutoOpenZone=openZoneStep,EventAutoCraftPotion=craf
             lootZone=2
         end
         setEventToggle(flag,on,function()
+            -- Consumables own independent workers: no movement/task/weather lease.
+            if flag=="EventAutoUsePotion"or flag=="EventAutoUseDice"then return step()end
             if miniGamePriority()then features[flag].status="Waiting: mini game";return 0.5 end
+            if sledUpgrade.priority then features[flag].status="Waiting: Sled Upgrades";return 0.5 end
             local a=automationDependencies()
             local work=maintenanceOwner(a)
             local consumable=flag=="EventAutoUsePotion"or flag=="EventAutoUseDice"
@@ -2602,10 +2952,11 @@ for flag,step in pairs({EventAutoOpenZone=openZoneStep,EventAutoCraftPotion=craf
             end
             local boost=machineBoostZone(a)
             if not consumable and work and flag~=machineFlags[work]then
+                if flag=="EventAutoBreakChest"then chestVisit.interrupted=true end
                 features[flag].status="Waiting: "..work;return 0.5
             end
             boost=boost or director.zone
-            if boost and not consumable
+            if boost and not consumable and not ownWork
                 and flag~="EventAutoBreakChest" and flag~="EventAutoCollectStationLoot"
                 and not(flag=="EventAutoStation"and stationSelection) then
                 features[flag].status="Waiting: boost zone "..boost
@@ -2621,6 +2972,8 @@ for flag,step in pairs({EventAutoOpenZone=openZoneStep,EventAutoCraftPotion=craf
     end}
 end
 function features.Stop()
+    stopEventEffects()
+    releaseSledUpgrade()
     stopSantaWalk();restoreSantaAuto()
     if eventApi then restoreSantaRoll(eventApi)end
     if miniGame.nativePaused and eventApi then restoreMiniGameRoll(eventApi)end

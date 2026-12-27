@@ -989,6 +989,32 @@ local function registerBackground(id,feature)
   {name=id,tab="Background"})
  registered[#registered+1]=id
 end
+local function createMiniGamePercent()
+    local id="EventMiniGamePercent"
+    local slot=group(list,id,0,0,338,66)
+    slot.LayoutOrder=#list:GetChildren()
+    local label=text(slot,"Mini Game %",4,19,178,28,true)
+    label.TextXAlignment=Enum.TextXAlignment.Left
+    local box=Instance.new("TextBox")
+    box.Size=UDim2.new(0,130,0,44);box.AnchorPoint=Vector2.new(1,0)
+    box.Position=UDim2.new(1,-8,0,11);box.BackgroundColor3=Color3.fromRGB(245,245,245)
+    box.TextColor3=Color3.fromRGB(35,35,35);box.TextSize=22;box.Font=Enum.Font.FredokaOne
+    box.ClearTextOnFocus=false;box.Parent=slot
+    local control={value=100}
+    function control:Set(value)
+        local n=tonumber(type(value)=="string"and value:gsub("%%","")or value)
+        assert(n and n==n and n>=0 and n<=100,"Mini game percent must be 0..100")
+        self.value=n;box.Text=tostring(n).."%"
+    end
+    control:Set(features[id].default)
+    registry:Register(id,"input",control,function(value)features[id].duy(value)end,{name="Mini Game %",tab="Functions"})
+    registry:Alias("MiniGamePercent",id)
+    registered[#registered+1]=id
+    connections[#connections+1]=box.FocusLost:Connect(function()
+        local ok=pcall(registry.Set,registry,id,box.Text)
+        if not ok then box.Text=tostring(control.value).."%"end
+    end)
+end
 -- [UI-14] STARTUP CONFIG — mặc định mới + launcher hiện tại, không phục hồi phiên cũ
 local function finish()
     -- Luôn làm mới bảng trước khi áp cấu hình bật tính năng.
@@ -1055,6 +1081,7 @@ createRulesInput("EventDiceTableRules","Dice table rules (JSON)","diceTable")
 -- EVENT MỚI: thêm {id="Flag", name="Caption"} và feature tương ứng trong event.lua.
 local eventControls = {
     {id="EventAutoMove",name="Auto Move"},
+    {id="EventReduceEffects",name="Reduce Effects (Coins / Auras)"},
     {id="EventAutoRoll",name="Auto Roll"},
     {id="EventTopRoll",name="Top Roll"},
     {id="EventAutoUpgrade",name="Auto Upgrade"},
@@ -1066,13 +1093,17 @@ local eventControls = {
     {id="EventAutoUseDice",name="Auto Use Dice"},
     {id="EventAutoDiceTable",name="Auto Dice Table"},
     {id="EventAutoElfWorkshop",name="Auto Elf Workshop"},
+    {id="EventAutoSledUpgrade",name="Auto Sled Upgrades"},
     {id="EventAutoPlayMiniGame",name="Auto Play Mini Game"},
     {id="EventAutoEvilSanta",name="Auto Evil Santa"},
     {id="EventAutoStation",name="Auto Station"},
     {id="EventAutoCollectStationLoot",name="Auto Collect Station Loot"},
     {id="EventAutoElfToday",name="Auto Elf Today"},
 }
-for _,entry in ipairs(eventControls) do createToggle(entry.id,entry.name) end
+for _,entry in ipairs(eventControls) do
+    if entry.id=="EventAutoPlayMiniGame"then createMiniGamePercent()end
+    createToggle(entry.id,entry.name)
+end
 for _,entry in ipairs(eventControls) do
     registry:Alias(entry.id:gsub("^Event",""),entry.id)
 end
