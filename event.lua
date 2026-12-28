@@ -184,6 +184,8 @@ local maintenanceOwner
 local priorityReader
 local director={enabled=false,movementEnabled=true,useHoverboard=true,movementMode="Teleport",zone=nil,fast=false,status="Idle",recoveries=0}
 local eventServices
+local stationWork={active=false,retryAt=0,confirmed=0,rejected={}}
+features.StationState=stationWork
 local upgradeVisit={priority=false,purchased=0,retryAt=0}
 features.UpgradeVisit=upgradeVisit
 features.ZoneDirector=director
@@ -569,6 +571,13 @@ local function miniGameStep(api)
     local feature=features.EventAutoPlayMiniGame
     if dismissSledSummary()then feature.status="Closed end card; continuing";return 0.2 end
     local id=api.instance.GetInstanceID()
+    local rideNative=miniGameDependencies()
+    if director.movementEnabled~=false and rideNative.run and rideNative.run.Auto and rideNative.run.SetAuto then
+        if miniGame.restoreRideAuto==nil then miniGame.restoreRideAuto=rideNative.run.Auto()==true end
+        if rideNative.run.Auto()and clock()>=(miniGame.rideAutoAt or 0)then
+            miniGame.rideAutoAt=clock()+2;rideNative.run.SetAuto(false)
+        end
+    end
     if evilSanta.priority and not(id=="NightSled"and miniGameDependencies().raid.Active())then
         feature.status="Waiting: Evil Santa";return 0.5
     end
@@ -593,8 +602,17 @@ local function miniGameStep(api)
     if miniGame.inside then
         miniGame.inside=false;miniGame.entering=false;miniGame.entryAt=nil;miniGame.completed+=1
         miniGame.retryAt=clock()+3
+        if features.TaskCycle then features.TaskCycle.Begin()end
     end
     if id~="ChristmasRng"then feature.status="Waiting: Christmas RNG";return 1 end
+    if features.TaskCycle then
+        features.TaskCycle.Tick()
+        if features.TaskCycle.phase=="work"then
+            restoreMiniGameRoll(api)
+            feature.status="Finishing tasks: "..tostring(features.TaskCycle.flag or "pass")
+            return .5
+        end
+    end
     if sledUpgrade.priority then feature.status="Waiting: Sled Upgrades";return 0.5 end
     if not miniGame.entering then restoreMiniGameRoll(api)end
     if director.movementEnabled==false then
@@ -614,6 +632,9 @@ local function miniGameStep(api)
         miniGame.retryAt=clock()+10;feature.status="Night Sled locked";return 1
     end
     local native=miniGameDependencies()
+    if not miniGame.entering and features.TaskCycle and not features.TaskCycle.ReadyForEntry()then
+        feature.status="Returning to hub before Mini Game";return .5
+    end
     if dismissOwnedMachineTab()then feature.status="Closed machine before mini game";return 0.2 end
     if not selectMiniGameNight(native)then feature.status="Waiting for sled level data";return 0.5 end
     -- A waiting roll is not a sent entry. Keep checking its native lock.
@@ -857,6 +878,7 @@ local function setEventToggle(flag,on,step)
                 ownedApi=api
                 if flag=="EventAutoRoll" and (stopped or not enabled[flag])then finishPendingRoll(api);return 0.05 end
                 if flag=="EventAutoRoll" then observeRolls(api) end
+                if features.TaskCycle then return features.TaskCycle.Run(flag,step,api)end
                 return step(api)
             end)
             if not ok then
@@ -900,6 +922,11 @@ features.EventAutoRoll={default=false,duy=function(on)
 end}
 features.EventAutoRoll.metrics=rollRuntime
 features.EventAutoPlayMiniGame={default=false,duy=function(on)
+    if not on and miniGame.restoreRideAuto~=nil then
+        local native=miniGameDependencies()
+        if native.run and native.run.SetAuto then native.run.SetAuto(miniGame.restoreRideAuto)end
+        miniGame.restoreRideAuto=nil
+    end
     if not on then
         if miniGame.nativePaused then restoreMiniGameRoll(eventDependencies())end
         miniGame.entering=false;miniGame.entryAt=nil;miniGame.inside=false
@@ -909,6 +936,7 @@ features.EventAutoPlayMiniGame={default=false,duy=function(on)
         if navigation then navigation.cancel();table.clear(navigation.requests)end
     end
     setEventToggle("EventAutoPlayMiniGame",on,miniGameStep)
+    if features.TaskCycle then features.TaskCycle.Reset()end
 end}
 features.EventAutoUpgrade={default=false,duy=function(on)
     if not on and stopUpgrade then stopUpgrade()end
@@ -1220,6 +1248,8 @@ maintenanceOwner=function(a)
     if sledUpgrade.priority then return "sledUpgrade"end
     if upgradeVisit.priority and enabled.EventAutoUpgrade then return "upgrade"end
     if eventServices and eventServices.owner then return eventServices.owner end
+    if stationWork and stationWork.active then return "station"end
+    if features.TaskCycle and enabled.EventAutoPlayMiniGame then return features.TaskCycle.Owner()end
     local high=machineBoostZone(a)~=nil
     local highFinished=maintenance.highActive==true and not high
     maintenance.highActive=high
@@ -2624,7 +2654,11 @@ local function sledUpgradeStep(api)
         releaseSledUpgrade();sledUpgrade.retryAt=clock()+5;feature.status="No affordable unlocked Sled Upgrades";return 1
     end
     local tab=a.tabs.Get()
-    if tab and tab~="NightSledUpgradeMachine"then releaseSledUpgrade();feature.status="Waiting for another game tab";return 0.5 end
+    if tab and tab~="NightSledUpgradeMachine"then
+        dismissSledSummary()
+        if a.tabs.Get()and a.tabs.Get()~="NightSledUpgradeMachine"then a.tabs.CloseTab()end
+        feature.status="Closing previous tab before Sled Upgrades";return .5
+    end
     if not sledUpgrade.priority then
         sledUpgrade.priority=true;sledUpgrade.startedAt=clock()
         sledUpgrade.restoreAuto=a.run.Auto()==true
@@ -2832,19 +2866,29 @@ local function piecePosition(piece)
     return nil
 end
 local stationPetCache={}
+-- [STATION-TRANSACTIONS] Native picker state, not the visible/virtualized pet cards.
 local stationSelection
 local function cancelStationSelection()
-    local pending=stationSelection
-    stationSelection=nil
-    if pending and pending.selector.SessionId()==pending.session then
-        nativeButton(pending.gui,function(button)return button.Name=="Close"end)
+    local pending=stationSelection;stationSelection=nil
+    if pending and pending.selector and pending.selector.SessionId()==pending.session then
+        local cancel=nativeFunction(pending.selector,"yield")
+        if cancel then pcall(cancel,false)else nativeButton(pending.gui,function(b)return b.Name=="Close"end)end
+    end
+    stationWork.active=false;stationWork.pending=nil;stationWork.deadline=nil
+    if navigation then
+        navigation.requests.station=nil
+        if navigation.leaseOwner=="station"then navigation.leaseUntil=nil end
+        if navigation.activeOwner=="station"then navigation.cancel()end
+        if navigation.machineOwner=="station"then
+            local tabs=require(game.ReplicatedStorage.Library.Client.TabController)
+            if tabs.Get()==navigation.machineTab then tabs.CloseTab()end
+            navigation.machineTab,navigation.machineOwner=nil,nil
+        end
     end
 end
 local function sameScalarEntry(a,b)
     if not a then return false end
-    for key,value in pairs(b)do
-        if type(value)=="table" or a[key]~=value then return false end
-    end
+    for key,value in pairs(b)do if type(value)=="table"or a[key]~=value then return false end end
     for key in pairs(a)do if b[key]==nil then return false end end
     return true
 end
@@ -2856,101 +2900,132 @@ local function stationInventoryPet(a,uid,entry)
     return pet
 end
 local function stationStep()
-    local s=stationDependencies()
-    local a=s.a
-    if not inEvent(a) then return 2 end
-    local instance=a.base.instance.Get()
-    local data=a.save.Get()
+    local feature=features.EventAutoStation
+    if clock()<stationWork.retryAt then return 1 end
+    local s=stationDependencies();local a=s.a
+    if not inEvent(a)then cancelStationSelection();return 2 end
+    local instance=a.base.instance.Get();local data=a.save.Get()
     if not instance or not data then return 2 end
-    local lib=game:GetService("ReplicatedStorage").Library
+    local lib=game.ReplicatedStorage.Library
     local selector=require(lib.Client.UI.InventorySelect)
     local selectGui=a.base.player.PlayerGui:FindFirstChild("InventorySelect")
+    local records=data.ChristmasRng and data.ChristmasRng.Stations or{}
+    local pending=stationWork.pending
+    if pending then
+        local record=records[tostring(pending.zone)];local done=false
+        if pending.kind=="pickup"then done=not(record and record.Entries and record.Entries[pending.entry])
+        else
+            done=s.stations.Used(record)>pending.used
+            if not done then for uid in pairs(record and record.Entries or{})do if not pending.before[uid]then done=true;break end end end
+        end
+        if done then
+            stationWork.confirmed+=1;cancelStationSelection();feature.status="Station change confirmed";return .5
+        end
+        if clock()>pending.deadline then
+            if pending.uid then stationWork.rejected[pending.uid]=clock()+30 end
+            cancelStationSelection();stationWork.retryAt=clock()+5;feature.status="Station response unconfirmed; will recheck Save";return 1
+        end
+        feature.status="Confirming station "..pending.kind;return .5
+    end
+    if stationWork.active and clock()>(stationWork.deadline or 0)then
+        cancelStationSelection();stationWork.retryAt=clock()+5;feature.status="Station visit timed out";return 1
+    end
     if stationSelection then
-        if director.zone or clock()>stationSelection.deadline then
-            cancelStationSelection();return 1
-        end
-        if selector.SessionId()~=stationSelection.session then stationSelection=nil;return 1 end
-        if not stationSelection.picked then
-            local uid=stationSelection.uid
-            stationSelection.picked=nativeButton(selectGui,function(button,callback)
-                if button.Name==uid or button:GetAttribute("UID")==uid then return true end
-                for _,up in ipairs(debug.getupvalues(callback))do
-                    if up==uid then return true end
-                    if type(up)=="table" and type(up.GetUID)=="function" and up:GetUID()==uid then return true end
+        local pick=stationSelection
+        local session=selector.SessionId()
+        if not pick.session then pick.session=session;return .25 end
+        if session~=pick.session then cancelStationSelection();feature.status="Station picker closed; retrying";return 1 end
+        if not pick.picked then
+            for _,state in ipairs(debug.getupvalues(selector.HasSelection))do
+                if type(state)=="table"and type(state.containers)=="table"then
+                    local bag=state.containers.Pet
+                    if bag and type(bag.SelectAll)=="function"and state.population.Pet and state.population.Pet[pick.uid]then
+                        bag:UnselectAll()
+                        bag:SelectAll(function(item)return item:GetUID()==pick.uid end)
+                        pick.picked=(bag:GetSelection()[pick.uid]or 0)>0;break
+                    end
                 end
-                return false
-            end)
-        elseif selector.HasSelection()then
-            nativeButton(selectGui,function(button)return button.Name=="Confirm"end)
-            stationSelection=nil
+            end
+            feature.status=pick.picked and "Selected strongest station pet"or "Waiting for native pet picker";return .25
         end
-        return 0.5
+        if selector.HasSelection()then
+            local record=records[tostring(pick.zone)];local before={}
+            for uid in pairs(record and record.Entries or{})do before[uid]=true end
+            local confirmed=nativeButton(selectGui,function(button)return button.Name=="Confirm"end)
+            if confirmed then
+                stationWork.pending={kind="insert",uid=pick.uid,zone=pick.zone,used=s.stations.Used(record),before=before,deadline=clock()+10}
+                stationSelection=nil;feature.status="Submitted station pet; awaiting Save"
+            end
+        end
+        return .5
     end
-    if director.zone then return 1 end
-    if selectGui and selectGui.Enabled then return 2 end
-    local records=data.ChristmasRng and data.ChristmasRng.Stations or {}
-    local best
-    local powers={}
-    local function powerOf(pet)
-        -- Native Compute uses StackKey + live damage multiplier (verified v27564).
-        -- Cache only within this pass so changing FFlags never leaves stale power.
-        local key=pet:StackKey()
-        if powers[key]==nil then powers[key]=s.damage.Compute(pet,0)end
-        return powers[key]
-    end
-    for uid,entry in pairs(data.Inventory.Pet or {}) do
+    if selectGui and selectGui.Enabled then feature.status="Waiting for existing inventory selection";return 1 end
+    local pets={};local bestDamage=s.stations.BestDamage(a.base.player)
+    for uid,entry in pairs(data.Inventory.Pet or{})do
+        if clock()<(stationWork.rejected[uid]or 0)then continue end
         local pet=stationInventoryPet(a,uid,entry)
-        if not pet:Directory().ugc and pet:GetExclusiveLevel()<=0 then
-            local power=powerOf(pet)
-            if type(power)=="number" and (not best or power>best.power) then best={uid=uid,power=power} end
-        end
+        if s.stations.CanStation(pet)then pets[#pets+1]={uid=uid,raw=entry,pet=pet,power=s.damage.Compute(pet,0)}end
     end
-    local inventory=data.Inventory.Pet or {}
+    local inventory=data.Inventory.Pet or{}
     for uid in pairs(stationPetCache)do if not inventory[uid]then stationPetCache[uid]=nil end end
-    if not best then return 3 end
-    for zone=2,5 do
-        if opened(a,zone) then
-            local record=records[tostring(zone)]
-            local slots=s.stations.Slots(a.base.player,zone)
-            local free=s.stations.Used(record)<slots
-            local weakest
+    for uid,untilAt in pairs(stationWork.rejected)do if clock()>=untilAt or not inventory[uid]then stationWork.rejected[uid]=nil end end
+    -- Fill vacancies first; upgrades of occupied slots follow in the same finite pass.
+    local plan
+    for _,freeOnly in ipairs({true,false})do
+        for zone=2,5 do
+            if not opened(a,zone)then continue end
+            local record=records[tostring(zone)];local free=s.stations.Used(record)<s.stations.Slots(a.base.player,zone)
+            if freeOnly~=free then continue end
+            local best,weakest
+            for _,row in ipairs(pets)do
+                local factor=s.stations.PetFactor(row.raw,zone,bestDamage)
+                if not best or factor>best.factor or factor==best.factor and row.power>best.power then
+                    best={uid=row.uid,factor=factor,power=row.power}
+                end
+            end
             if not free then
-                for uid,entry in pairs(record and record.Entries or {}) do
-                    if entry.State=="held" and type(entry.Pet)=="table" then
-                        local pet=a.items.From("Pet",table.clone(entry.Pet))
-                        local power=powerOf(pet)
-                        if type(power)=="number" and (not weakest or power<weakest.power) then
-                            weakest={uid=uid,power=power}
-                        end
+                for uid,entry in pairs(record and record.Entries or{})do
+                    if entry.State=="held"and type(entry.Pet)=="table"then
+                        local pet=a.items.From("Pet",table.clone(entry.Pet));local power=s.damage.Compute(pet,0)
+                        local factor=s.stations.PetFactor(entry.Pet,zone,bestDamage)
+                        if not weakest or factor<weakest.factor or factor==weakest.factor and power<weakest.power then weakest={uid=uid,factor=factor,power=power}end
                     end
                 end
             end
-            if free or weakest and best.power>weakest.power then
-                local position=piecePosition(s.world.ManagePiece(instance.model,zone))
-                if not position or not approach(a,position,"station",8,zone) then return 1 end
-                local panel=require(lib.Client.ChristmasRngCmds.StationPanel)
-                panel.Open(zone)
-                local gui=require(lib.Client.MachineScreens).Get(panel.MACHINE)
-                if free then
-                    if nativeButton(gui,function(button)
-                        local title=button:FindFirstChild("Title")
-                        return button.Name:match("^Slot%d+$")~=nil and title and title:IsA("TextLabel")and title.Text=="Add Pet!"
-                    end)then
-                        task.wait(0.2)
-                        stationSelection={uid=best.uid,session=selector.SessionId(),deadline=clock()+8,selector=selector,gui=selectGui}
-                    end
-                else
-                    nativeButton(gui,function(_,callback)
-                        for _,up in ipairs(debug.getupvalues(callback))do if up==weakest.uid then return true end end
-                        return false
-                    end)
-                end
-                return 2
+            if best and(free or weakest and(best.factor>weakest.factor or best.factor==weakest.factor and best.power>weakest.power))then
+                plan={zone=zone,best=best,weakest=not free and weakest or nil};break
             end
         end
+        if plan then break end
     end
-    return 5
+    if not plan then cancelStationSelection();feature.status="Stations complete; no stronger eligible pet";stationWork.retryAt=clock()+3;return 1 end
+    stationWork.active=true;stationWork.deadline=stationWork.deadline or clock()+90
+    local position=piecePosition(s.world.ManagePiece(instance.model,plan.zone))
+    if not position or not approach(a,position,"station",8,plan.zone)then feature.status="Going to station "..plan.zone;return .5 end
+    local panel=require(lib.Client.ChristmasRngCmds.StationPanel);local tabs=require(lib.Client.TabController)
+    if tabs.Get()~=panel.MACHINE then
+        if tabs.Get()then dismissSledSummary();if tabs.Get()then tabs.CloseTab()end end
+        panel.Open(plan.zone);feature.status="Opening station "..plan.zone;return .5
+    end
+    local nav=getNavigation(a);nav.machineTab=panel.MACHINE;nav.machineOwner="station"
+    local gui=require(lib.Client.MachineScreens).Get(panel.MACHINE)
+    if plan.weakest then
+        if nativeButton(gui,function(_,callback)
+            for _,up in ipairs(debug.getupvalues(callback))do if up==plan.weakest.uid then return true end end;return false
+        end)then
+            stationWork.pending={kind="pickup",entry=plan.weakest.uid,zone=plan.zone,deadline=clock()+10}
+            feature.status="Picking up weakest station pet"
+        end
+    elseif nativeButton(gui,function(button)
+        local title=button:FindFirstChild("Title")
+        return button.Name:match("^Slot%d+$")~=nil and title and title:IsA("TextLabel")and title.Text=="Add Pet!"
+    end)then
+        stationSelection={uid=plan.best.uid,zone=plan.zone,selector=selector,gui=selectGui}
+        feature.status="Opening station pet picker"
+    end
+    return .5
 end
+-- [STATION-TRANSACTIONS-END]
 local nextStationLoot=clock()+300
 local lootZone=2
 local function collectStationStep()
@@ -3195,6 +3270,7 @@ do
         if jobs.__dialogs then return end
         jobs.__dialogs=task.defer(function()
             while not stopped do
+                if features.TaskCycle then pcall(features.TaskCycle.Tick)end
                 local ok,closed=pcall(dismissSledSummary)
                 if ok and closed then eventServices.dialogClosures+=1 end
                 task.wait(0.5)
@@ -3258,19 +3334,20 @@ local function leaderboardRank(data)
     if value==0 then return nil,"Not ranked"end
     return nil,"Waiting for leaderboard"
 end
-local boardCatalog,boardCatalogUntil={},0
+local boardCatalog,boardCatalogUntil,boardCatalogModel={},0,nil
 local function discoverBoards(s)
-    if clock()<boardCatalogUntil then return boardCatalog end
+    local instance=s.a.base.instance.Get()
+    local model=instance and instance.model
+    if clock()<boardCatalogUntil and model==boardCatalogModel then return boardCatalog end
     local found={}
     local function add(id)
         if type(id)=="string"and(id:lower():find("christmasrng",1,true)or id:find("NightSled",1,true))then found[id]=true end
     end
-    for id in pairs(s.contests or{})do add(id)end
-    local instance=s.a.base.instance.Get()
     local interact=instance and instance.model:FindFirstChild("INTERACT")
     if interact then for _,object in ipairs(interact:GetChildren())do add(object:GetAttribute("LeaderboardID"))end end
+    -- Only boards physically present in this part; old contest definitions remain in Directory.
     local result={};for id in pairs(found)do result[#result+1]=id end;table.sort(result)
-    boardCatalog=result;boardCatalogUntil=clock()+60
+    boardCatalog=result;boardCatalogUntil=clock()+60;boardCatalogModel=model
     return result
 end
 local nextBoardRefresh=0
@@ -3327,10 +3404,11 @@ function stats.ReadEvent()
         local rank,status=leaderboardRank(s.boards.Get(id))
         out.boards[#out.boards+1]={id=id,name=id,rank=rank,status=status}
     end
-    local rollBoard,luckBoard=eventBoardIds(s.boardConfig,s.part)
-    out.rollBoardId,out.luckBoardId=rollBoard,luckBoard
-    out.rollRank,out.rollRankStatus=leaderboardRank(rollBoard and s.boards.Get(rollBoard))
-    out.luckRank,out.luckRankStatus=leaderboardRank(luckBoard and s.boards.Get(luckBoard))
+    for _,row in ipairs(out.boards)do
+        local lower=row.id:lower()
+        if lower:find("christmasrngroll",1,true)then out.rollBoardId=row.id;out.rollRank=row.rank;out.rollRankStatus=row.status
+        elseif lower:find("christmasrngpoints",1,true)then out.luckBoardId=row.id;out.luckRank=row.rank;out.luckRankStatus=row.status end
+    end
     if not boardRefreshing and clock()>=nextBoardRefresh then
         nextBoardRefresh=clock()+60
         boardRefreshing=true
@@ -3344,6 +3422,137 @@ function stats.ReadEvent()
     end
     return out
 end
+-- [EVENT-TASK-CYCLE] One bounded pass between mini-game rounds; never wait for a new chest.
+do
+    local cycle={phase="free",index=1,completed=0,history={}}
+    features.TaskCycle=cycle
+    local order={"EventAutoDecorateTree","EventAutoElfToday","EventAutoOpenZone","EventAutoUpgrade",
+        "EventAutoSledUpgrade","EventAutoStation","EventAutoCraftPotion","EventAutoDiceTable",
+        "EventAutoElfWorkshop","EventAutoBreakChest","EventAutoEvilSanta"}
+    local owners={EventAutoDecorateTree="decorTree",EventAutoElfToday="elf",EventAutoOpenZone="openZone",
+        EventAutoUpgrade="upgrade",EventAutoSledUpgrade="sledUpgrade",EventAutoStation="station",
+        EventAutoCraftPotion="craftPotion",EventAutoDiceTable="diceTable",EventAutoElfWorkshop="elfWorkshop",
+        EventAutoBreakChest="chest",EventAutoEvilSanta="evilSanta"}
+    local function cleanup(flag)
+        if flag=="EventAutoStation"then cancelStationSelection()
+        elseif flag=="EventAutoUpgrade"and stopUpgrade then stopUpgrade()
+        elseif flag=="EventAutoSledUpgrade"then releaseSledUpgrade()
+        elseif flag=="EventAutoDecorateTree"then
+            eventServices.owner=nil;eventServices.decor.exitPosition=nil;eventServices.decor.deadline=nil
+        elseif flag=="EventAutoBreakChest"then clearChestTarget()
+        elseif flag=="EventAutoEvilSanta"then stopSantaWalk();evilSanta.priority=false;restoreSantaAuto()end
+        if navigation then
+            local owner=owners[flag];navigation.requests[owner]=nil
+            if navigation.leaseOwner==owner then navigation.leaseUntil=nil end
+            if navigation.activeOwner==owner then navigation.cancel()end
+            if navigation.machineOwner==owner then
+                dismissOwnedMachineTab();navigation.machineOwner=nil;navigation.machineTab=nil
+            end
+        end
+        if type(mutating)=="table"and mutating.flag==flag then mutating=false end
+    end
+    function cycle.Reset()
+        if cycle.flag then cleanup(cycle.flag)end
+        cycle.phase=enabled.EventAutoPlayMiniGame and "play"or "free"
+        cycle.flag=nil;cycle.queue=nil;cycle.at=nil;cycle.index=1
+    end
+    function cycle.Begin()
+        cycle.phase="work";cycle.index=1;cycle.flag=nil;cycle.at=nil;cycle.queue={}
+        for _,flag in ipairs(order)do if enabled[flag]then cycle.queue[#cycle.queue+1]=flag end end
+        startMachinePass()
+        stationWork.retryAt=0
+        eventServices.decor.nextAt=0
+        cycle.chestStarted=false
+        miniGame.entering=false;miniGame.entryAt=nil
+    end
+    function cycle.Finish(reason)
+        local flag=cycle.flag
+        if flag then
+            cleanup(flag)
+            cycle.history[#cycle.history+1]={flag=flag,result=reason,at=clock()}
+            if #cycle.history>32 then table.remove(cycle.history,1)end
+        end
+        cycle.flag=nil;cycle.at=nil;cycle.index+=1
+    end
+    function cycle.Tick()
+        if not enabled.EventAutoPlayMiniGame then
+            if cycle.phase~="free"then cycle.Reset()end;return
+        end
+        if cycle.phase=="free"then cycle.phase="play"end
+        if cycle.phase~="work"then return end
+        if cycle.flag and not enabled[cycle.flag]then cycle.Finish("disabled")end
+        if cycle.flag and(clock()-(cycle.at or clock())> (cycle.flag=="EventAutoElfWorkshop"and 600 or 180))then
+            features[cycle.flag].status="Visit timed out; continuing other tasks"
+            cycle.Finish("timeout")
+        end
+        while not cycle.flag do
+            local flag=cycle.queue and cycle.queue[cycle.index]
+            if not flag then cycle.phase="play";cycle.completed+=1;return end
+            if enabled[flag]then cycle.flag=flag;cycle.at=clock();break end
+            cycle.index+=1
+        end
+    end
+    function cycle.Owner()
+        cycle.Tick()
+        return cycle.phase=="work"and owners[cycle.flag]or nil
+    end
+    function cycle.ReadyForEntry()
+        local a=automationDependencies();local instance=a.base.instance.Get()
+        local root=a.base.player.Character and a.base.player.Character:FindFirstChild("HumanoidRootPart")
+        if not instance or not root then return false end
+        if a.chestWorld.Inside(instance.model,1,root.Position)and not a.chestWorld.InsideYard(instance.model,root.Position)then return true end
+        local hub=a.chestWorld.ZoneTeleport(instance.model,1)
+        return hub and approach(a,hub.Position,"miniEntry",5,1)or false
+    end
+    local function finished(flag)
+        local status=features[flag].status or ""
+        if flag=="EventAutoStation"then return status:find("Stations complete",1,true)or status:find("response unconfirmed",1,true)end
+        if flag=="EventAutoCraftPotion"then return #automation.craftPotions==0 or not maintenance.pending.craftPotion end
+        if flag=="EventAutoDiceTable"then return #automation.diceTable==0 or not maintenance.pending.diceTable end
+        if flag=="EventAutoElfWorkshop"then return not maintenance.pending.elfWorkshop end
+        if flag=="EventAutoBreakChest"then
+            local alive=features.HasActiveChest()
+            if alive then cycle.chestStarted=true;return false end
+            return true -- No chest now, or the one owned by this pass has ended.
+        end
+        if flag=="EventAutoDecorateTree"then
+            return not eventServices.owner and not eventServices.decor.exitPosition
+                and(status:find("Luck x",1,true)or status:find("luck renewed",1,true)or status:find("Waiting for all five",1,true))
+        end
+        if flag=="EventAutoElfToday"then return status:find("already claimed",1,true)or status:find("spawn",1,true)or status:find("locked zone",1,true)end
+        if flag=="EventAutoOpenZone"then
+            local a=automationDependencies();local zone=a.zones.NextZone(function(z)return a.zoneCmds.IsUnlocked(z)end)
+            local price=zone and a.zones.PriceForZone(zone)
+            return not zone or not price or not a.currency.CanAfford("ChristmasRngCoins",price)
+        end
+        if flag=="EventAutoUpgrade"then return not upgradeVisit.priority and not upgradeVisit.pending
+            and(status:find("All upgrades owned",1,true)or status:find("No affordable",1,true)or status:find("pass complete",1,true)or status:find("unavailable",1,true)or status:find("timed out",1,true))end
+        if flag=="EventAutoSledUpgrade"then return not sledUpgrade.priority and not sledUpgrade.pending
+            and(status:find("No affordable",1,true)or status:find("timed out",1,true))end
+        if flag=="EventAutoEvilSanta"then return not evilSanta.priority and not evilSanta.entering end
+        return false
+    end
+    function cycle.Run(flag,step,api)
+        if not owners[flag]or not enabled.EventAutoPlayMiniGame then return step(api)end
+        cycle.Tick()
+        if cycle.phase~="work"or cycle.flag~=flag then
+            features[flag].status=cycle.phase=="play"and "Waiting for Mini Game round"or "Waiting: "..tostring(cycle.flag)
+            return .5
+        end
+        local epochAt=cycle.at
+        local ok,delay=pcall(step,api)
+        if cycle.flag~=flag or cycle.at~=epochAt then return .5 end -- Late response from an expired visit.
+        if not ok then cycle.Finish("error: "..tostring(delay));error(delay,0)end
+        if finished(flag)then
+            local status=features[flag].status or ""
+            local deferred=status:find("unconfirmed",1,true)or status:find("Waiting for",1,true)or status:find("unavailable",1,true)or status:find("locked zone",1,true)
+            cycle.Finish(deferred and "deferred: "..status or "done")
+        end
+        return delay or .5
+    end
+end
+-- [EVENT-TASK-CYCLE-END]
+
 for flag,step in pairs({EventAutoOpenZone=openZoneStep,EventAutoCraftPotion=craftPotionStep,
     EventAutoUsePotion=usePotionStep,EventAutoUseDice=useDiceStep,EventAutoDiceTable=diceTableStep,
     EventAutoBreakChest=chestStep,EventAutoStation=stationStep,
@@ -3376,7 +3585,10 @@ for flag,step in pairs({EventAutoOpenZone=openZoneStep,EventAutoCraftPotion=craf
         setEventToggle(flag,on,function()
             -- Consumables own independent workers: no movement/task/weather lease.
             if flag=="EventAutoUsePotion"or flag=="EventAutoUseDice"then return step()end
-            if miniGamePriority()then features[flag].status="Waiting: mini game";return 0.5 end
+            if miniGamePriority()then
+                if flag=="EventAutoStation"then cancelStationSelection()end
+                features[flag].status="Waiting: mini game";return 0.5
+            end
             if sledUpgrade.priority then features[flag].status="Waiting: Sled Upgrades";return 0.5 end
             local a=automationDependencies()
             local work=maintenanceOwner(a)
@@ -3390,20 +3602,24 @@ for flag,step in pairs({EventAutoOpenZone=openZoneStep,EventAutoCraftPotion=craf
                 features[flag].status=work and "Waiting: "..work or "Pass done; next check within 60s"
                 return 1
             end
-            if not consumable and work and flag~=machineFlags[work]then
+            if not consumable and work and flag~=machineFlags[work]and not(flag=="EventAutoStation"and work=="station")
+                and not(features.TaskCycle and features.TaskCycle.phase=="work"and features.TaskCycle.flag==flag)then
                 if flag=="EventAutoBreakChest"then chestVisit.interrupted=true end
                 features[flag].status="Waiting: "..work;return 0.5
             end
-            if mutating then return 0.2 end
-            mutating=true
+            if mutating and(type(mutating)~="table"or clock()-mutating.at<25)then return .2 end
+            local token={flag=flag,at=clock()};mutating=token
             local ok,result=pcall(step)
-            mutating=false
+            if mutating==token then mutating=false end
             if not ok then error(result,0) end
             return result
         end)
     end}
 end
 function features.Stop()
+    if miniGame.restoreRideAuto~=nil and miniGameApi and miniGameApi.run then
+        pcall(miniGameApi.run.SetAuto,miniGame.restoreRideAuto);miniGame.restoreRideAuto=nil
+    end
     if eventServices then eventServices.Stop()end
     if stopUpgrade then stopUpgrade()end
     stopEventEffects()

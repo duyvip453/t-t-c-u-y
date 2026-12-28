@@ -6,11 +6,22 @@ getgenv().DuyDuyConfig = {
     controls = { MovementMode = "Teleport", MiniGamePercent = 100 }, -- 0 = mức1, 100 = mức cao nhất đã mở
     -- Đổi thứ tự tùy ý; không có offer trong danh sách thì chọn ngẫu nhiên.
     workshopPriority = {"Icey Dice", "Lucky Dice", "Lucky Dice III", "Mega Lucky Dice II", "Mega Lucky Dice", "Lucky Dice II"},
+    -- Nút tùy chọn, chỉ bấm một lần sau bước chọn server. Để trống nếu tự bấm UI.
+    actions = {
+        -- { press = "UseLuckyDice" },
+        -- { press = "UseLuckyDiceII" },
+        -- { press = "UseLuckyDiceIII" },
+        -- { press = "UseMegaLuckyDice" },
+        -- { press = "UseMegaLuckyDiceII" },
+        -- { press = "UseIceyDice" },
+        -- { press = "UseGigaDice" },
+        -- { press = "PetMerchant" }, -- chuyển pet hợp lệ thành coin, giữ equip + đồng hạng damage cao nhất
+    },
 
     toggles = {
         AutoMove = true, -- tắt để ngừng toàn bộ di chuyển của script và tự đi
         ReduceEffects = true, -- tắt popup coin, confetti và particle/aura; dùng được cả normal
-        HopLowOnce = false, -- chọn server ít người một lần lúc khởi động, không đổi vì người mới vào
+        HopLowOnce = true, -- trước khi vào event/bật worker; đúng một lần, không đổi vì người mới vào
         AutoHoverboard = true, -- đoạn dài dùng ván, gần đích đi bộ
         AutoRoll = false,      -- tăng tốc thủ công; Auto + Hide của game vẫn chạy khi false
         TopRoll = true,        -- boost speed bật AutoRoll tạm, hết boost trả trạng thái trước đó; false không đổi AutoRoll
@@ -20,7 +31,7 @@ getgenv().DuyDuyConfig = {
         AutoCraftPotion = true,
         AutoElfWorkshop = false, -- potion -> dice table -> Workshop hết key; thứ tự ở workshopPriority
         AutoDecorateTree = false, -- đủ cả5 nguyên liệu: decorate/claim, renew khi buff luck hết (~15p)
-        AutoPlayMiniGame = false, -- xong chuyến máy thì vào Night Sled, dùng Boost, tự đóng thông báo rồi lặp; cần AutoMove
+        AutoPlayMiniGame = false, -- Mini Game -> một vòng toàn bộ việc đã bật -> Mini Game; chest tối đa1, không có thì bỏ qua
         AutoSledUpgrade = false, -- đi máy Sled Upgrades ở hub giữa các lượt; nhường Santa/lượt đang chạy
         AutoEvilSanta = false, -- chờ Santa mở, native entry rồi đi bộ/tap/gửi pet; cần AutoMove
 
@@ -99,12 +110,5 @@ loadstring(game:HttpGet(
     "https://raw.githubusercontent.com/duyvip453/t-t-c-u-y/refs/heads/main/UI.lua?t=" .. os.time()
 ))()
 
--- Nút bấm một lần (không đặt vào toggles). Chỉ bỏ comment nút muốn dùng.
--- getgenv().DuyDuyUI:Press("UseLuckyDice")
--- getgenv().DuyDuyUI:Press("UseLuckyDiceII")
--- getgenv().DuyDuyUI:Press("UseLuckyDiceIII")
--- getgenv().DuyDuyUI:Press("UseMegaLuckyDice")
--- getgenv().DuyDuyUI:Press("UseMegaLuckyDiceII")
--- getgenv().DuyDuyUI:Press("UseIceyDice")
--- getgenv().DuyDuyUI:Press("UseGigaDice")
--- getgenv().DuyDuyUI:Press("PetMerchant") -- bán pet hợp lệ còn lại, giữ equip + đồng hạng damage cao nhất
+-- Khi giao diện ở server đích đã ready, cũng có thể gọi DuyDuyUI:Press("UseIceyDice").
+-- Dùng actions ở trên nếu muốn bấm qua launcher, để không gọi UI giữa lúc đang tele.

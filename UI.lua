@@ -253,6 +253,83 @@ local featureChunk=loadModule("event.lua",state and state.eventSource)
 local settingChunk=loadModule("setting.lua",state and state.settingSource)
 local previous=env.DuyDuyController
 if previous and previous.Stop then previous.Stop() end
+-- [EVENT-BOOT-PLACEMENT] Runs before entering RNG, creating features, or starting workers.
+local function initialPlacement()
+    local on=true
+    for _,key in ipairs({"controls","toggles","flags"})do
+        local wanted=launchConfig[key]
+        if type(wanted)=="table"then
+            if wanted.HopLowOnce~=nil then on=wanted.HopLowOnce end
+            if wanted.EventHopLowOnce~=nil then on=wanted.EventHopLowOnce end
+        end
+    end
+    if on==false then return false end
+    local tele=game:GetService("TeleportService")
+    local ok,saved=pcall(tele.GetTeleportSetting,tele,"DuyDuyEventInitialPlacement")
+    if env.DuyDuyEventHopComplete or ok and saved==true or env.DuyDuyEventStartupHop==game.JobId then return false end
+    env.DuyDuyEventStartupHop=game.JobId
+    pcall(tele.SetTeleportSetting,tele,"DuyDuyEventInitialPlacement",true)
+    local queue=queue_on_teleport or queue_on_tp
+    if type(queue)~="function"then env.DuyDuyEventBootStatus="No teleport queue; staying in this server";return false end
+    local http=game:GetService("HttpService");local players=game:GetService("Players")
+    local target,cursor
+    local fetched,problem=pcall(function()
+        for _=1,3 do
+            local url=("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100&excludeFullGames=true"):format(game.PlaceId)
+            if cursor then url..="&cursor="..http:UrlEncode(cursor)end
+            local data=http:JSONDecode(game:HttpGet(url))
+            for _,server in ipairs(data.data or{})do
+                if type(server.id)=="string"and type(server.playing)=="number"and type(server.maxPlayers)=="number"
+                    and server.id~=game.JobId and server.playing>0 and server.playing<server.maxPlayers
+                    and(not target or server.playing<target.playing)then target=server end
+            end
+            cursor=data.nextPageCursor;if target or not cursor then break end
+        end
+    end)
+    if not fetched then env.DuyDuyEventBootStatus="Server list unavailable: "..tostring(problem);return false end
+    if not target or #players:GetPlayers()<=target.playing+1 then
+        env.DuyDuyEventBootStatus="Already in a low-population server";return false
+    end
+    local config=http:JSONEncode(launchConfig)
+    local ticket=game.JobId..":"..tostring(os.clock())
+    pcall(tele.SetTeleportSetting,tele,"DuyDuyEventPlacementTicket",ticket)
+    local source=("if game.PlaceId==%d and os.time()-%d<120 and game:GetService('TeleportService'):GetTeleportSetting('DuyDuyEventPlacementTicket')==%q then game:GetService('TeleportService'):SetTeleportSetting('DuyDuyEventPlacementTicket',false);getgenv().DuyDuyEventHopComplete=true;getgenv().DuyDuyConfig=game:GetService('HttpService'):JSONDecode(%q);loadstring(game:HttpGet(%q))()end")
+        :format(game.PlaceId,os.time(),ticket,config,RAW_BASE.."UI.lua?entry="..os.time())
+    local queued,reason=pcall(queue,source)
+    if not queued then env.DuyDuyEventBootStatus="Could not queue launcher: "..tostring(reason);return false end
+    local boot={active=true,startup="Joining a low-population server before starting Event"}
+    local failureConnection
+    local function stopBoot()
+        boot.active=false
+        if failureConnection then failureConnection:Disconnect();failureConnection=nil end
+    end
+    boot.Stop=stopBoot
+    if state and state.onCleanup then state.onCleanup(stopBoot)end
+    local origin=game.JobId
+    local function resumeHere()
+        if not boot.active or game.JobId~=origin then return end
+        stopBoot();env.DuyDuyConfig=launchConfig
+        pcall(tele.SetTeleportSetting,tele,"DuyDuyEventPlacementTicket",false)
+        env.DuyDuyEventBootStatus="Teleport failed; starting in the current server"
+        local loaded,result=pcall(function()return assert(loadstring(game:HttpGet(RAW_BASE.."UI.lua?resume="..os.time())))(state)end)
+        if not loaded then warn("[Duy Duy] Restart after teleport failure: "..tostring(result))end
+    end
+    failureConnection=tele.TeleportInitFailed:Connect(function(player)
+        if player==players.LocalPlayer then task.defer(resumeHere)end
+    end)
+    local sent,err=pcall(tele.TeleportToPlaceInstance,tele,game.PlaceId,target.id,players.LocalPlayer)
+    if not sent then
+        stopBoot();pcall(tele.SetTeleportSetting,tele,"DuyDuyEventPlacementTicket",false)
+        env.DuyDuyEventBootStatus=tostring(err);return false
+    end
+    task.delay(35,resumeHere)
+    env.DuyDuyController=boot
+    return boot
+end
+local placement=initialPlacement()
+if placement then return placement end
+-- [EVENT-BOOT-PLACEMENT-END]
+
 local eventContext=state and state.eventContext or {}
 if type(eventContext)~="table" then eventContext={} end
 if eventContext.startedAt==nil then eventContext.startedAt=scriptStartedAt end
@@ -625,7 +702,7 @@ scroll.Parent = panel
 local informationLabels={}
 local informationBoxes={}
 local informationRows={}
-local rowCounts={6,6}
+local rowCounts={7,6}
 for index=1,2 do
     local box = group(scroll,"Information"..index,(index-1)*352,0,336,0)
     box.AutomaticSize=Enum.AutomaticSize.Y
@@ -652,6 +729,16 @@ for index=1,2 do
         label.TextYAlignment=Enum.TextYAlignment.Top
         informationLabels[index][row]=label
     end
+end
+do
+    local frames,seconds=0,0
+    connections[#connections+1]=game:GetService("RunService").RenderStepped:Connect(function(dt)
+        frames+=1;seconds+=dt
+        if seconds>=1 then
+            controller.fps=frames/seconds;frames,seconds=0,0
+            if panel.Visible then informationLabels[1][7].Text="FPS: "..math.floor(controller.fps+0.5)end
+        end
+    end)
 end
 
 -- Vùng kiểm tra kho; chưa đọc hoặc sửa inventory.
@@ -1124,50 +1211,7 @@ end
 -- BACKGROUND: không có nút; tải độc lập từ repo này.
 configureBackground(registerBackground)
 
--- One startup placement only. No player-count listener and no recurring hop loop.
-features.EventHopLowOnce={default=false,duy=function(on)
-    if not on or controller.hopHandled or env.DuyDuyEventHopComplete
-        or env.DuyDuyEventStartupHop==game.JobId then return end
-    controller.hopHandled=true
-    env.DuyDuyEventStartupHop=game.JobId
-    task.defer(function()
-        while not controller.stopped and not registry.ready do task.wait(.1)end
-        if controller.stopped then return end
-        local feature=features.EventHopLowOnce
-        local ok,problem=pcall(function()
-            local http=game:GetService("HttpService")
-            local queue=queue_on_teleport or queue_on_tp
-            assert(type(queue)=="function","Executor has no teleport queue; staying in this server")
-            local target,cursor
-            for _=1,3 do
-                local url=("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100&excludeFullGames=true"):format(game.PlaceId)
-                if cursor then url..="&cursor="..http:UrlEncode(cursor)end
-                local data=http:JSONDecode(game:HttpGet(url))
-                for _,server in ipairs(data.data or{})do
-                    if server.id~=game.JobId and server.playing>0 and server.playing<server.maxPlayers
-                        and(not target or server.playing<target.playing)then target=server end
-                end
-                cursor=data.nextPageCursor
-                if target or not cursor then break end
-            end
-            if controller.stopped or not registry:Get("EventHopLowOnce")then return end
-            if not target then feature.status="No other server available; staying here";return end
-            local config=table.clone(launchConfig);config.controls={};config.toggles={}
-            for _,entry in ipairs(registry:List())do
-                if entry.type~="button"then
-                    config[entry.type=="toggle"and "toggles"or "controls"][entry.id]=registry:Get(entry.id)
-                end
-            end
-            config.actions=nil -- Do not repeat explicitly pressed consumable/merchant actions after hopping.
-            local encoded=http:JSONEncode(config)
-            queue(("if game.JobId==%q then getgenv().DuyDuyEventHopComplete=true;getgenv().DuyDuyConfig=game:GetService('HttpService'):JSONDecode(%q);loadstring(game:HttpGet(%q))() end")
-                :format(target.id,encoded,RAW_BASE.."UI.lua?hop="..os.time()))
-            feature.status="Joining low-population server once"
-            game:GetService("TeleportService"):TeleportToPlaceInstance(game.PlaceId,target.id,game:GetService("Players").LocalPlayer)
-        end)
-        if not ok then feature.status=tostring(problem);feature.lastError=tostring(problem)end
-    end)
-end}
+features.EventHopLowOnce={default=true,status=env.DuyDuyEventBootStatus,duy=function()end}
 createToggle("EventHopLowOnce","Low Server (Startup Once)")
 registry:Alias("HopLowOnce","EventHopLowOnce")
 

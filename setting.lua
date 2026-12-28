@@ -2349,7 +2349,7 @@ local function suppressGameUI(on)
   if gui==protectedGui or not gui:IsA("ScreenGui") or hidden[gui]~=nil then return end
   -- Machine/popup Enabled is also native control state, not just decoration.
   local name=gui.Name:lower()
-  if gui.Name=="_MACHINES"or gui.Name=="NightSledSummary"or gui.Name=="Message"
+  if gui.Name=="_MACHINES"or gui.Name=="InventorySelect"or gui.Name=="NightSledSummary"or gui.Name=="Message"
    or name:find("notification",1,true)or name:find("notice",1,true)or name:find("alert",1,true)then return end
   hidden[gui]=gui.Enabled
   gui.Enabled=false
