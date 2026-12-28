@@ -1106,6 +1106,7 @@ local queue, pending = {}, setmetatable({}, {__mode="k"})
 local first, last = 1, 0
 local processing = false
 local scanStack={}
+local rescanRoots=setmetatable({},{__mode="k"})
 local metrics={processed=0,failed=0,dropped=0,maxChunkMs=0,skippedFX=0,bindings=0}
 controller.metrics=metrics
 local visualBindings={}
@@ -1300,8 +1301,8 @@ end
 -- Chọn thuộc tính hiển thị cần đổi theo loại instance.
 -- Same shared property tables as rank; avoid allocating a table per scanned part.
 local hiddenPart={{"LocalTransparencyModifier",1}}
-local hiddenSuperPart={{"LocalTransparencyModifier",1},{"CastShadow",false},
-    {"Material",Enum.Material.Plastic},{"Reflectance",0}}
+-- Avoid rebuilding streamed mesh materials while 3D rendering is already off.
+local hiddenSuperPart={{"LocalTransparencyModifier",1},{"CastShadow",false}}
 local hiddenTexture={{"Transparency",1}}
 local hiddenSound={{"Volume",0}}
 local hiddenSky={{"CelestialBodiesShown",false},{"StarCount",0}}
@@ -1463,6 +1464,7 @@ local function clearParentRecord(parent)
     local record=parkedParents[parent]
     if not record then return end
     parkedParents[parent]=nil
+    record.closed=true
     for _,connection in ipairs(record.connections)do pcall(function()connection:Disconnect()end)end
 end
 local function forgetParked(instance)
@@ -1485,6 +1487,11 @@ local function finishSceneCleanup()
 end
 local function enqueueMaintenance(kind,instance,parent)
     if maintenancePending[instance]==kind then return end
+    if maintenanceFirst>1024 then
+        local compact={}
+        for index=maintenanceFirst,maintenanceLast do compact[#compact+1]=maintenance[index]end
+        maintenance=compact;maintenanceFirst=1;maintenanceLast=#compact
+    end
     maintenanceLast+=1
     maintenance[maintenanceLast]={kind=kind,instance=instance,parent=parent}
     maintenancePending[instance]=kind
@@ -1516,7 +1523,10 @@ local function processMaintenance(entry)
         assert(instance.Parent~=sceneVault,"Scene restore rejected")
         metrics.restored+=1
     else
-        if parent==workspace or parent:IsDescendantOf(workspace)then return end
+        if parent==workspace or parent:IsDescendantOf(workspace)then
+            local record=parkedParents[parent];if record then record.unloading=false end
+            return
+        end
         if instance.Parent==sceneVault then instance:Destroy()end
         assert(instance.Parent~=sceneVault,"Scene cleanup rejected")
     end
@@ -1554,13 +1564,15 @@ local function parkGeometry(instance)
     if not record then
         record={children={},connections={}}
         parkedParents[parent]=record
-        local function unload()
-            if parent:IsDescendantOf(workspace) or parent==workspace then return end
+        local function unload(force)
+            if record.closed or record.unloading then return end
+            if not force and(parent:IsDescendantOf(workspace) or parent==workspace)then return end
+            record.unloading=true
             queueSceneItems("unload",record.children,parent)
         end
         record.connections[1]=parent.AncestryChanged:Connect(function()task.defer(unload)end)
         record.connections[2]=parent.Destroying:Connect(function()
-            queueSceneItems("unload",record.children,parent)
+            unload(true)
         end)
     end
     -- Mark before reparent: DescendantRemoving must not restore this object's properties.
@@ -1711,19 +1723,38 @@ end
 
 local function enqueue(instance, walk)
     if walk then
-        scanStack[#scanStack+1]={items={instance},index=1}
+        scanStack[#scanStack+1]={items={instance},index=1,root=instance}
         return
     end
     local existing = pending[instance]
     if existing then existing.walk = existing.walk or walk; return end
-    if last-first>=2048 then metrics.dropped+=1;return end
+    -- Bound sparse array indices during continuous arrivals, not only when idle.
+    if first>1024 then
+        local compact={}
+        for index=first,last do compact[#compact+1]=queue[index]end
+        queue=compact;first=1;last=#compact
+    end
+    if last-first+1>=2048 then
+        metrics.dropped+=1
+        -- Streaming bursts are coalesced into a bounded root rescan, never a scan per event.
+        local root=instance
+        while root.Parent and root.Parent~=workspace and root.Parent~=lighting do root=root.Parent end
+        local count=0;for _ in pairs(rescanRoots)do count+=1 end
+        if count<16 or rescanRoots[root]then rescanRoots[root]=true end
+        return
+    end
     last += 1
     local item = {instance=instance, walk=walk}
     pending[instance], queue[last] = item, item
+    metrics.queuePeak=math.max(metrics.queuePeak or 0,last-first+1)
 end
 local function nextScan()
     while #scanStack>0 do
         local frame=scanStack[#scanStack]
+        if frame.root and not frame.root.Parent and frame.root~=workspace and frame.root~=lighting then
+            scanStack[#scanStack]=nil
+            continue -- Release snapshots of maps destroyed before their scan finishes.
+        end
         local item=frame.items[frame.index]
         if item then frame.index+=1;return item end
         scanStack[#scanStack]=nil
@@ -1735,6 +1766,10 @@ local function processOne(instance)
     -- Lighting có bộ thuộc tính toàn cục riêng, không phục hồi trong lượt quét cảnh.
     if instance == lighting then return false end
     if sceneVault and instance:IsDescendantOf(sceneVault)then return false end
+    if not instance:IsDescendantOf(workspace)and not instance:IsDescendantOf(lighting)then
+        if originals[instance]then applyProperties(instance,{})end
+        return false
+    end
     if states.super then
         if parkGeometry(instance)then return true end
         guardReactivatedEffect(instance)
@@ -1762,7 +1797,7 @@ startProcessing=function()
         metrics.yields+=1
         runService.Heartbeat:Wait()
         local lastError
-        while maintenanceFirst<=maintenanceLast or (controller.active and (first <= last or #scanStack>0)) do
+        while maintenanceFirst<=maintenanceLast or (controller.active and (first <= last or #scanStack>0 or next(rescanRoots))) do
             local began=os.clock()
             local deadline = began+0.0005
             for step=1,12 do
@@ -1782,6 +1817,10 @@ startProcessing=function()
                     break -- At most one scene mutation per Heartbeat, including restore/unload.
                 end
                 if not controller.active then break end
+                if first>last and #scanStack==0 then
+                    local root=next(rescanRoots)
+                    if root then rescanRoots[root]=nil;scanStack[1]={items={root},index=1,root=root};metrics.rescans=(metrics.rescans or 0)+1 end
+                end
                 local object,walk
                 if first<=last and (step%4==1 or #scanStack==0) then
                     local entry=queue[first];queue[first]=nil;first+=1
@@ -1798,7 +1837,7 @@ startProcessing=function()
                 -- A property failure on one node must not skip its entire subtree.
                 if walk and (not sceneVault or object.Parent~=sceneVault) then
                     local got,children=pcall(function()return object:GetChildren()end)
-                    if got and #children>0 then scanStack[#scanStack+1]={items=children,index=1} end
+                    if got and #children>0 then scanStack[#scanStack+1]={items=children,index=1,root=object} end
                     if not got then metrics.failed+=1 end
                 end
                 if not ok then metrics.failed+=1 end
@@ -1806,18 +1845,22 @@ startProcessing=function()
                     lastError=tostring(problem)
                     if metrics.failed<=5 then warn("[Optimize] Skipped object: " .. lastError) end
                 end
-                metrics.maxStepMs=math.max(metrics.maxStepMs,(os.clock()-stepAt)*1000)
+                local elapsed=(os.clock()-stepAt)*1000
+                if elapsed>metrics.maxStepMs then
+                    metrics.maxStepMs=elapsed
+                    metrics.slowestClass=object.ClassName;metrics.slowestName=object.Name
+                end
                 if ok and problem==true then break end
             end
             metrics.maxChunkMs=math.max(metrics.maxChunkMs,(os.clock()-began)*1000)
-            if maintenanceFirst<=maintenanceLast or (controller.active and (first<=last or #scanStack>0))then
+            if maintenanceFirst<=maintenanceLast or (controller.active and (first<=last or #scanStack>0 or next(rescanRoots)))then
                 metrics.yields+=1
                 runService.Heartbeat:Wait()
             end
         end
         table.clear(maintenance);table.clear(maintenancePending)
         maintenanceFirst,maintenanceLast=1,0
-        table.clear(queue);table.clear(pending);table.clear(scanStack)
+        table.clear(queue);table.clear(pending);table.clear(scanStack);table.clear(rescanRoots)
         first,last,processing=1,0,false
         if controller.active and controller.refreshEvent and not states.super then
             controller.refreshEvent = false
@@ -1849,15 +1892,16 @@ local function watchRoots()
         if parkedGeometry[instance] or (sceneVault and instance:IsDescendantOf(sceneVault))then return end
         removeEffectGuard(instance)
         if originals[instance] then
-            -- Trả thuộc tính ngay khi object rời scope, không giữ object đã bị game dọn.
-            pcall(applyProperties,instance,{})
+            -- Map unload can remove thousands of nodes in one frame. Restore in the
+            -- same paced worker instead of doing all property writes inside the signal.
+            enqueue(instance,false);startProcessing()
         end
     end)
 end
 
 -- Chỉ quét khi đổi trạng thái; xử lý theo lô, không quét lại toàn map mỗi frame.
 local function refreshVisuals()
-    table.clear(scanStack)
+    table.clear(scanStack);table.clear(rescanRoots)
     if anyVisual() then
         watchRoots()
         for _,root in ipairs({workspace,lighting}) do enqueue(root,true) end
@@ -2112,7 +2156,7 @@ controller.stop=function()
     for object in pairs(objectBoxes) do pcall(removeObjectBox,object) end
     for instance in pairs(originals) do pcall(applyProperties,instance,{}) end
     refreshEventVisuals()
-    table.clear(queue);table.clear(pending);table.clear(scanStack)
+    table.clear(queue);table.clear(pending);table.clear(scanStack);table.clear(rescanRoots)
     first,last=1,0
     requestRendering("super",false)
     syncItemPopups()
@@ -2303,6 +2347,10 @@ local function suppressGameUI(on)
  local pg=game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui")
  local function hide(gui)
   if gui==protectedGui or not gui:IsA("ScreenGui") or hidden[gui]~=nil then return end
+  -- Machine/popup Enabled is also native control state, not just decoration.
+  local name=gui.Name:lower()
+  if gui.Name=="_MACHINES"or gui.Name=="NightSledSummary"or gui.Name=="Message"
+   or name:find("notification",1,true)or name:find("notice",1,true)or name:find("alert",1,true)then return end
   hidden[gui]=gui.Enabled
   gui.Enabled=false
   local record={}

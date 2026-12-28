@@ -26,6 +26,8 @@ assert(playMode=="normal" or playMode=="kaitun","mode must be normal or kaitun")
 launchConfig.mode=playMode
 -- [UI-RETIRED] Chỉ nhận diện tên cũ để launcher không lỗi; không đăng ký hay chạy chúng.
 local retiredControls = {
+    AutoBoostZones=true,AutoPeppermintSpeed=true,EventAutoBoostZones=true,
+    EventAutoCollectStationLoot=true,AutoCollectStationLoot=true,
     AutoFarm=true,
     AutoRank=true,
     AutoRebirth=true,
@@ -254,6 +256,7 @@ if previous and previous.Stop then previous.Stop() end
 local eventContext=state and state.eventContext or {}
 if type(eventContext)~="table" then eventContext={} end
 if eventContext.startedAt==nil then eventContext.startedAt=scriptStartedAt end
+eventContext.mode=playMode
 local features=featureChunk(eventContext)
 assert(type(features)=="table" and type(features.Stop)=="function" and type(features.Statistics)=="table",
     "event.lua must return features, Stop and Statistics")
@@ -290,7 +293,7 @@ local function configureBackground(registerBackground)
     end
     for id in pairs(settings.Defaults) do
      features[id]=assert(background[id],"Missing background feature: "..id)
-     registerBackground(id,features[id])
+     if not retiredControls[id]then registerBackground(id,features[id])end
     end
 end
 
@@ -603,8 +606,8 @@ local scroll = Instance.new("ScrollingFrame")
 scroll.Name = "Content"
 scroll.BackgroundTransparency = 1
 scroll.BorderSizePixel = 0
-scroll.Position = UDim2.fromOffset(20,34)
-scroll.Size = UDim2.new(1,-40,1,-54)
+scroll.Position = UDim2.fromOffset(20,78)
+scroll.Size = UDim2.new(1,-40,1,-98)
 scroll.CanvasSize = UDim2.fromOffset(0,0)
 scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
 scroll.ScrollingDirection = Enum.ScrollingDirection.Y
@@ -621,7 +624,8 @@ scroll.Parent = panel
 -- [UI-10] INFORMATION — chỉ dựng nhãn; dữ liệu/tính toán nằm ở ST-INFO1/2.
 local informationLabels={}
 local informationBoxes={}
-local rowCounts={10,8}
+local informationRows={}
+local rowCounts={6,6}
 for index=1,2 do
     local box = group(scroll,"Information"..index,(index-1)*352,0,336,0)
     box.AutomaticSize=Enum.AutomaticSize.Y
@@ -629,6 +633,7 @@ for index=1,2 do
     header(box,"INFORMATION "..index,336)
     informationLabels[index]={}
     local rows=group(box,"Rows",8,36,320,0)
+    informationRows[index]=rows
     rows.AutomaticSize=Enum.AutomaticSize.Y
     local layout=Instance.new("UIListLayout")
     layout.Padding=UDim.new(0,6)
@@ -671,6 +676,7 @@ petGrid.Parent=petList
 -- Vùng chức năng; logic thực tế nằm trong event 1.lua (GitHub: event.lua).
 -- [UI-12] FUNCTIONS LAYOUT — grid và tự tăng chiều dài nội dung
 local functions = group(scroll,"Functions",0,354,688,0)
+functions.Position=UDim2.fromOffset(0,0)
 functions.AutomaticSize = Enum.AutomaticSize.Y
 header(functions,"FUNCTIONS",688)
 local list = group(functions,"List",0,36,688,0)
@@ -694,11 +700,7 @@ local function refreshEventHint() eventHint.Visible=grid.AbsoluteContentSize.Y<=
 connections[#connections+1]=grid:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(refreshEventHint)
 refreshEventHint()
 local function repositionFunctions()
-    local logicalHeight=inventory.AbsoluteSize.Y/math.max(0.1,scale.Scale)
-    local y=inventory.Position.Y.Offset+logicalHeight+16
-    if math.abs(functions.Position.Y.Offset-y)>0.5 then
-        functions.Position=UDim2.fromOffset(0,y)
-    end
+    functions.Position=UDim2.fromOffset(0,0)
 end
 connections[#connections+1]=inventory:GetPropertyChangedSignal("AbsoluteSize"):Connect(repositionFunctions)
 connections[#connections+1]=inventory:GetPropertyChangedSignal("Position"):Connect(repositionFunctions)
@@ -711,6 +713,47 @@ end
 for _,box in ipairs(informationBoxes) do
     connections[#connections+1]=box:GetPropertyChangedSignal("AbsoluteSize"):Connect(repositionInventory)
 end
+
+-- [UI-PAGES] Reuse the existing native design; one content surface per tab.
+local activePage="Stats"
+local merchantStatus
+local dicePage=group(scroll,"Dice",0,0,688,0);dicePage.AutomaticSize=Enum.AutomaticSize.Y
+local diceLayout=Instance.new("UIListLayout");diceLayout.Padding=UDim.new(0,10);diceLayout.Parent=dicePage
+local toolsPage=group(scroll,"Tools",0,0,688,0);toolsPage.AutomaticSize=Enum.AutomaticSize.Y
+local toolsLayout=Instance.new("UIListLayout");toolsLayout.Padding=UDim.new(0,10);toolsLayout.Parent=toolsPage
+local pageButtons={}
+local function selectPage(page)
+    activePage=page
+    for _,box in ipairs(informationBoxes)do box.Visible=page=="Stats"end
+    inventory.Visible=page=="Stats";functions.Visible=page=="Automation"
+    dicePage.Visible=page=="Dice";toolsPage.Visible=page=="Tools"
+    scroll.CanvasPosition=Vector2.zero
+    for name,b in pairs(pageButtons)do b.BackgroundColor3=name==page and Color3.fromRGB(160,210,240)or Color3.fromRGB(230,230,230)end
+end
+for index,page in ipairs({"Stats","Automation","Dice","Tools"})do
+    local b=Instance.new("TextButton");b.Size=UDim2.fromOffset(160,32)
+    b.Position=UDim2.fromOffset(22+(index-1)*174,38);b.Text=page;b.TextSize=19;b.Parent=panel
+    pageButtons[page]=b
+    local id="Open"..page.."Tab"
+    registry:Register(id,"button",{},function()selectPage(page)end,{name=page,tab="Window"})
+    registered[#registered+1]=id
+    connections[#connections+1]=b.Activated:Connect(function()registry:Press(id)end)
+end
+local diceCards={}
+local function renderDice(rows)
+    for index,row in ipairs(rows)do
+        local card=diceCards[row.id]
+        if not card then
+            local slot=group(dicePage,row.id,0,0,688,86);slot.LayoutOrder=index
+            local image=Instance.new("ImageLabel");image.Size=UDim2.fromOffset(72,72);image.Position=UDim2.fromOffset(4,5)
+            image.BackgroundTransparency=1;image.Parent=slot
+            local label=text(slot,"",86,20,398,42,true);label.TextXAlignment=Enum.TextXAlignment.Left;label.TextSize=20
+            card={slot=slot,image=image,label=label};diceCards[row.id]=card
+        end
+        card.image.Image=row.icon or"";card.label.Text=row.name.."  x"..tostring(row.amount or 0)
+    end
+end
+selectPage("Stats")
 
 -- ============================================================================
 -- [UI-STATS] RENDER ONLY — số liệu/baseline/rate do ST-* trong event 1.lua cung cấp.
@@ -753,32 +796,6 @@ local function renderInfo2(data)
         setText(left[index+3],kind..": "..string.format("%.0f",data.counts[kind] or 0)..growthText(data.rates[kind]))
     end
 end
--- [UI-BOOST-TIMERS] Static rich-text colors; no animation/render-frame worker.
-local boostStyles={
-    {"SP Roll",{"#338BE8"}},
-    {"x3 Coin",{"#9A632F"}},
-    {"Gold RB",{"#DE5555","#D98C32","#B79D20","#51A65F","#348FCC","#7862CD","#B45DAA"}},
-    {"Shiny",{"#929CA8"}},
-}
-local function boostColorText(value,colors)
-    if #colors==1 then return '<font color="'..colors[1]..'">'..value..'</font>'end
-    local pieces={}
-    for i=1,#value do
-        pieces[i]='<font color="'..colors[(i-1)%#colors+1]..'">'..value:sub(i,i)..'</font>'
-    end
-    return table.concat(pieces)
-end
-local function boostTimerLine(style,row)
-    local title=boostColorText(style[1],style[2])
-    local time=row and row.text or "--:--"
-    if row and row.active then time=boostColorText(time,style[2])end
-    return title..": "..time
-end
-local function renderBoostTimers(rows)
-    for index,style in ipairs(boostStyles)do
-        setText(informationLabels[1][index+6],boostTimerLine(style,rows[index]))
-    end
-end
 local function renderEvent(data)
     local right=informationLabels[2]
     if data.outside then
@@ -792,8 +809,19 @@ local function renderEvent(data)
     setText(right[4],"Station slots: "..data.stationUsed.." / "..data.stationSlots)
     setText(right[5],"Rolls: "..formatNumber(data.rolls))
     setText(right[6],"Luck: x"..formatNumber(data.luck))
-    setText(right[7],"Top rolls: "..(data.rollRank and "#"..data.rollRank or data.rollRankStatus or "Waiting for leaderboard"))
-    setText(right[8],"Top luck: "..(data.luckRank and "#"..data.luckRank or data.luckRankStatus or "Waiting for leaderboard"))
+    local count=6
+    for _,row in ipairs(data.boards or{})do
+        count+=1
+        if not right[count]then
+            local label=text(informationRows[2],"",0,0,320,24,true)
+            label.LayoutOrder=count;label.AutomaticSize=Enum.AutomaticSize.Y;label.TextScaled=false
+            label.TextSize=18;label.TextWrapped=true;label.TextXAlignment=Enum.TextXAlignment.Left
+            right[count]=label
+        end
+        right[count].Visible=true
+        setText(right[count],row.name..": "..(row.rank and "#"..formatNumber(row.rank)..(row.status=="Estimated"and " ~"or "")or row.status or "Waiting"))
+    end
+    for i=count+1,#right do right[i].Visible=false end
 end
 -- [UI-STATS-PETS] — thẻ theo key, chỉ sửa/chèn/xóa phần đã đổi.
 local cards={}
@@ -890,29 +918,32 @@ local function refreshStatistics()
     updateStatistic("Inventory",statistics.ReadInventory,renderInventory)
     updateStatistic("Info2",statistics.ReadInfo2,renderInfo2)
     updateStatistic("Event",statistics.ReadEvent,renderEvent)
-    updateStatistic("Boost",statistics.ReadBoostTimers,renderBoostTimers)
+    updateStatistic("Dice",statistics.ReadDice,renderDice)
 end
 local function startStatistics()
     if statsJob then return end
     local statistics=features.Statistics
     statsJob=task.defer(function()
         local now=os.clock()
-        local nextInfo,nextInventory,nextBoost=now+2,now+5,now+1
+        local nextInfo,nextInventory,nextDice=now+2,now+5,now+5
         while not controller.stopped do
             local visible=panel.Visible
             local now=os.clock()
             if gui.Enabled then
-                if now>=nextBoost then
-                    nextBoost=now+(visible and 1 or 10)
-                    updateStatistic("Boost",statistics.ReadBoostTimers,renderBoostTimers)
+                if visible and activePage=="Tools"and merchantStatus then
+                    setText(merchantStatus,features.EventPetMerchant.status or "Press the button to start.")
                 end
-                if now>=nextInfo then
-                    nextInfo=now+(visible and 2 or 10)
+                if now>=nextDice and activePage=="Dice"and visible then
+                    nextDice=now+5
+                    updateStatistic("Dice",statistics.ReadDice,renderDice)
+                end
+                if visible and activePage=="Stats"and now>=nextInfo then
+                    nextInfo=now+2
                     updateStatistic("Info1",statistics.ReadInfo1,renderInfo1)
                     updateStatistic("Info2",statistics.ReadInfo2,renderInfo2)
                     updateStatistic("Event",statistics.ReadEvent,renderEvent)
                 end
-                if visible and now>=nextInventory then
+                if visible and activePage=="Stats"and now>=nextInventory then
                     nextInventory=now+5
                     updateStatistic("Inventory",statistics.ReadInventory,renderInventory)
                 end
@@ -946,7 +977,7 @@ local function createToggle(id,caption)
     end
     control:Set(feature.default==true)
     registry:Register(id,"toggle",control,function(on) feature.duy(on,features) end,
-        {name=caption,tab="Functions"})
+        {name=caption,tab="Automation"})
     registered[#registered+1] = id
     connections[#connections+1] = controlButton.Activated:Connect(function()
         registry:Set(id,not control.value)
@@ -981,6 +1012,7 @@ end
 local function createMovementMode()
     local id="EventMovementMode"
     local slot=group(list,id,0,0,338,60);slot.LayoutOrder=#list:GetChildren()
+    slot.Visible=playMode~="kaitun"
     local button=Instance.new("TextButton");button.Size=UDim2.new(1,-8,1,-8);button.Position=UDim2.fromOffset(4,4)
     button.TextSize=19;button.Parent=slot
     local control={value={"Teleport"},options={"Teleport","Walk"},multiSelect=false}
@@ -1037,11 +1069,11 @@ local function finish()
     refreshStatistics()
     -- Chỉ áp cấu hình sau khi đã tạo hết control, và đã hợp nhất override.
     local known, merged = {}, {}
-    for id,value in pairs(settings.Defaults) do merged[id]=value end
+    for id,value in pairs(settings.Defaults) do if not retiredControls[id]then merged[id]=value end end
     for _,entry in ipairs(registry:List()) do
         known[entry.id] = entry.type
         if entry.type=="input" then merged[entry.id]=registry:Get(entry.id) end
-        if features[entry.id]and features[entry.id].default~=nil then merged[entry.id]=features[entry.id].default end
+        if entry.type~="input"and features[entry.id]and features[entry.id].default~=nil then merged[entry.id]=features[entry.id].default end
     end
     local ok, problem = pcall(function()
         for _,key in ipairs({"controls","toggles","flags"}) do
@@ -1051,6 +1083,7 @@ local function finish()
                 for id,value in pairs(values) do
                     if retiredControls[id] then continue end
                     id=registry:Resolve(id)
+                    if id=="EventWorkshopPriority"and type(value)=="table"then value=game:GetService("HttpService"):JSONEncode(value)end
                     assert(known[id] and known[id]~="button","Unknown config flag: "..tostring(id))
                     merged[id] = value
                 end
@@ -1080,6 +1113,7 @@ local function finish()
     registry.ready = true
     gui.Parent = pg
     resize()
+    features.StartSupportServices()
     startStatistics()
     return controller
 end
@@ -1089,7 +1123,54 @@ end
 -- [UI-15] EDIT HERE: KHAI BÁO NÚT — logic cùng tên đặt trong event 1.lua
 -- BACKGROUND: không có nút; tải độc lập từ repo này.
 configureBackground(registerBackground)
-registry:Alias("AutoBoostZones","AutoPeppermintSpeed")
+
+-- One startup placement only. No player-count listener and no recurring hop loop.
+features.EventHopLowOnce={default=false,duy=function(on)
+    if not on or controller.hopHandled or env.DuyDuyEventHopComplete
+        or env.DuyDuyEventStartupHop==game.JobId then return end
+    controller.hopHandled=true
+    env.DuyDuyEventStartupHop=game.JobId
+    task.defer(function()
+        while not controller.stopped and not registry.ready do task.wait(.1)end
+        if controller.stopped then return end
+        local feature=features.EventHopLowOnce
+        local ok,problem=pcall(function()
+            local http=game:GetService("HttpService")
+            local queue=queue_on_teleport or queue_on_tp
+            assert(type(queue)=="function","Executor has no teleport queue; staying in this server")
+            local target,cursor
+            for _=1,3 do
+                local url=("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100&excludeFullGames=true"):format(game.PlaceId)
+                if cursor then url..="&cursor="..http:UrlEncode(cursor)end
+                local data=http:JSONDecode(game:HttpGet(url))
+                for _,server in ipairs(data.data or{})do
+                    if server.id~=game.JobId and server.playing>0 and server.playing<server.maxPlayers
+                        and(not target or server.playing<target.playing)then target=server end
+                end
+                cursor=data.nextPageCursor
+                if target or not cursor then break end
+            end
+            if controller.stopped or not registry:Get("EventHopLowOnce")then return end
+            if not target then feature.status="No other server available; staying here";return end
+            local config=table.clone(launchConfig);config.controls={};config.toggles={}
+            for _,entry in ipairs(registry:List())do
+                if entry.type~="button"then
+                    config[entry.type=="toggle"and "toggles"or "controls"][entry.id]=registry:Get(entry.id)
+                end
+            end
+            config.actions=nil -- Do not repeat explicitly pressed consumable/merchant actions after hopping.
+            local encoded=http:JSONEncode(config)
+            queue(("if game.JobId==%q then getgenv().DuyDuyEventHopComplete=true;getgenv().DuyDuyConfig=game:GetService('HttpService'):JSONDecode(%q);loadstring(game:HttpGet(%q))() end")
+                :format(target.id,encoded,RAW_BASE.."UI.lua?hop="..os.time()))
+            feature.status="Joining low-population server once"
+            game:GetService("TeleportService"):TeleportToPlaceInstance(game.PlaceId,target.id,game:GetService("Players").LocalPlayer)
+        end)
+        if not ok then feature.status=tostring(problem);feature.lastError=tostring(problem)end
+    end)
+end}
+createToggle("EventHopLowOnce","Low Server (Startup Once)")
+registry:Alias("HopLowOnce","EventHopLowOnce")
+
 createMovementMode()
 createRulesInput("EventCraftPotionRules","Craft potion rules (JSON)","craftPotions")
 createRulesInput("EventUsePotionRules","Use potion rules (JSON)","usePotions")
@@ -1114,7 +1195,7 @@ local eventControls = {
     {id="EventAutoPlayMiniGame",name="Auto Play Mini Game"},
     {id="EventAutoEvilSanta",name="Auto Evil Santa"},
     {id="EventAutoStation",name="Auto Station"},
-    {id="EventAutoCollectStationLoot",name="Auto Collect Station Loot"},
+    {id="EventAutoDecorateTree",name="Auto Decorated Tree"},
     {id="EventAutoElfToday",name="Auto Elf Today"},
 }
 for _,entry in ipairs(eventControls) do
@@ -1123,6 +1204,42 @@ for _,entry in ipairs(eventControls) do
 end
 for _,entry in ipairs(eventControls) do
     registry:Alias(entry.id:gsub("^Event",""),entry.id)
+end
+-- Every press uses the registry, including external launchers and Kaitun.
+do
+    local id="EventWorkshopPriority"
+    local value=game:GetService("HttpService"):JSONEncode(launchConfig.workshopPriority or features[id].default)
+    local slot=group(list,id,0,0,338,66);slot.LayoutOrder=#list:GetChildren()
+    local box=Instance.new("TextBox");box.Size=UDim2.new(1,-8,1,-8);box.Position=UDim2.fromOffset(4,4)
+    box.TextSize=14;box.TextWrapped=true;box.ClearTextOnFocus=false;box.Parent=slot
+    local control={value=value}
+    function control:Set(v)assert(type(v)=="string","Workshop priority must be JSON text");self.value=v;box.Text=v end
+    control:Set(value)
+    registry:Register(id,"input",control,function(v)features[id].duy(v)end,{name="Workshop priority (JSON)",tab="Automation"})
+    registry:Alias("WorkshopPriority",id);registered[#registered+1]=id
+    connections[#connections+1]=box.FocusLost:Connect(function()local ok=pcall(registry.Set,registry,id,box.Text);if not ok then box.Text=control.value end end)
+end
+do
+local rows=features.Statistics.ReadDice();renderDice(rows)
+for index,name in ipairs({"Lucky Dice","Lucky Dice II","Lucky Dice III","Mega Lucky Dice","Mega Lucky Dice II","Icey Dice","Giga Dice"})do
+    local id="Use"..name:gsub(" ","")
+    local row=rows[index];local slot=diceCards[row.id].slot
+    local b=Instance.new("TextButton");b.Text="Use";b.TextSize=22;b.Size=UDim2.fromOffset(150,50);b.Position=UDim2.fromOffset(522,18);b.Parent=slot
+    registry:Register(id,"button",{},function()return features.UseDiceOnce(name)end,{name=name,tab="Dice"})
+    registered[#registered+1]=id
+    connections[#connections+1]=b.Activated:Connect(function()registry:Press(id)end)
+end
+end
+do
+    local id="EventPetMerchant"
+    local b=Instance.new("TextButton");b.Name=id;b.Text="Pet Merchant: convert unused pets";b.TextSize=22;b.Size=UDim2.fromOffset(680,60);b.Parent=toolsPage
+    local hint=text(toolsPage,"Keeps equipped pets and every highest-damage pet. Other eligible pets become coins.",0,0,680,60,true)
+    hint.LayoutOrder=1;hint.TextSize=18;hint.TextWrapped=true
+    local status=text(toolsPage,"Press the button to start.",0,0,680,60,true);status.LayoutOrder=2;status.TextSize=18;status.TextWrapped=true
+    merchantStatus=status
+    registry:Register(id,"button",{},features[id].press,{name="Pet Merchant",tab="Tools"})
+    registry:Alias("PetMerchant",id);registered[#registered+1]=id
+    connections[#connections+1]=b.Activated:Connect(function()registry:Press(id);status.Text=features[id].status end)
 end
 if features.SetRollControl then
     features.SetRollControl(function(on)

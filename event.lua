@@ -182,7 +182,8 @@ local nativeRollOwned=false
 local approach,atMachine,nativeButton,nativeFunction,useInventoryDice,useSpeedDice,readBoostZone
 local maintenanceOwner
 local priorityReader
-local director={enabled=true,movementEnabled=true,useHoverboard=true,movementMode="Teleport",zone=nil,fast=false,status="Idle",recoveries=0}
+local director={enabled=false,movementEnabled=true,useHoverboard=true,movementMode="Teleport",zone=nil,fast=false,status="Idle",recoveries=0}
+local eventServices
 local upgradeVisit={priority=false,purchased=0,retryAt=0}
 features.UpgradeVisit=upgradeVisit
 features.ZoneDirector=director
@@ -686,6 +687,15 @@ local function santaWalk(a,api,position)
         if a.hoverManager then a.hoverManager.Unequip(api.player)end
         return false
     end
+    if input.mode=="kaitun"then
+        if root.Anchored or stopped or director.movementEnabled==false then return false end
+        if clock()<(evilSanta.directAt or 0)then return false end
+        local target=position+Vector3.new(0,hum.HipHeight+root.Size.Y/2,0)
+        root.AssemblyLinearVelocity=Vector3.zero;root.AssemblyAngularVelocity=Vector3.zero
+        root.CFrame=CFrame.new(target)*root.CFrame.Rotation
+        evilSanta.directAt=clock()+0.5
+        return true
+    end
     local walk=evilSanta.walk
     if not walk or walk.root~=root or (walk.goal-position).Magnitude>4 then
         stopSantaWalk()
@@ -928,7 +938,7 @@ local function stopEventEffects()
             pcall(function()if object[key]==record.last then object[key]=record.original end end)
         end
     end
-    table.clear(own.queue);table.clear(own.scan);table.clear(own.records)
+    table.clear(own.queue);table.clear(own.pending);table.clear(own.scan);table.clear(own.records)
 end
 features.EventReduceEffects={default=true,duy=function(on)
     stopEventEffects()
@@ -941,7 +951,7 @@ features.EventReduceEffects={default=true,duy=function(on)
             world=workspace,lighting=game:GetService("Lighting"),players=game:GetService("Players")}
     end
     local own={active=true,bindings={},connections={},records=setmetatable({},{__mode="k"}),
-        queue={},scan={},suppressed=0,processed=0,failed=0}
+        queue={},pending=setmetatable({},{__mode="k"}),scan={},suppressed=0,processed=0,failed=0}
     eventEffects=own;features.EffectsState=own
     local function scope()
         local id=api.instance.GetInstanceID()
@@ -986,7 +996,7 @@ features.EventReduceEffects={default=true,duy=function(on)
         own.processed+=1
     end
     local function enqueue(object)
-        if own.active and scope()and kind(object)and #own.queue<2048 then own.queue[#own.queue+1]=object end
+        if own.active and scope()and not own.pending[object]and kind(object)and #own.queue<2048 then own.pending[object]=true;own.queue[#own.queue+1]=object end
     end
     for _,root in ipairs({api.world,api.lighting})do
         own.connections[#own.connections+1]=root.DescendantAdded:Connect(enqueue)
@@ -1008,13 +1018,14 @@ features.EventReduceEffects={default=true,duy=function(on)
             for object,properties in pairs(own.records)do
                 for key,record in pairs(properties)do pcall(function()if object[key]==record.last then object[key]=record.original end end)end
             end
-            table.clear(own.records);table.clear(own.scan);table.clear(own.queue)
+            table.clear(own.records);table.clear(own.scan);table.clear(own.queue);table.clear(own.pending)
         end
         own.inScope=active
         if not active then return end
         local deadline=clock()+0.001
         for _=1,64 do
             local object=table.remove(own.queue)
+                if object then own.pending[object]=nil end
             if not object then
                 object=table.remove(own.scan)
                 if object then
@@ -1208,6 +1219,7 @@ end
 maintenanceOwner=function(a)
     if sledUpgrade.priority then return "sledUpgrade"end
     if upgradeVisit.priority and enabled.EventAutoUpgrade then return "upgrade"end
+    if eventServices and eventServices.owner then return eventServices.owner end
     local high=machineBoostZone(a)~=nil
     local highFinished=maintenance.highActive==true and not high
     maintenance.highActive=high
@@ -1251,11 +1263,21 @@ function features.RestoreMachinePassState(value)
 end
 -- [RNG-ELF-WORKSHOP] Exact IDs from Types.ChristmasRng.DICE, never substring matching.
 local workshopPriority={"Fire","LD1","LD3","Mega2","Mega1","LD2"}
+features.EventWorkshopPriority={default={"Icey Dice","Lucky Dice","Lucky Dice III","Mega Lucky Dice II","Mega Lucky Dice","Lucky Dice II"},duy=function(value)
+    if type(value)=="string"then value=game:GetService("HttpService"):JSONDecode(value)end
+    assert(type(value)=="table","WorkshopPriority must be an ordered array")
+    local result,seen={},{}
+    for _,name in ipairs(value)do
+        local id=assert(diceId(name),"Unknown Workshop dice: "..tostring(name))
+        assert(not seen[id],"Duplicate Workshop priority: "..tostring(name));seen[id]=true;result[#result+1]=id
+    end
+    workshopPriority=result
+end}
 local function workshopChoice(offers,types,items)
     if type(offers)~="table"then return nil end
     local ranks={}
     for rank,key in ipairs(workshopPriority)do
-        local id=types.DICE[key]
+        local id=types.DICE[key]or key
         if id then ranks[id]=rank end
     end
     local selected,best
@@ -1966,7 +1988,33 @@ local function createNavigation(a)
         end
         return best
     end
+    -- Kaitun explicitly permits coordinate movement; Normal keeps native travel/walk.
+    function nav.moveDirect(request,epoch)
+        if not valid(epoch)or director.movementEnabled==false then return false end
+        local character,root,hum=body()
+        if not character or not root or not hum or root.Anchored then return false end
+        if request.zone>1 and not a.zoneCmds.IsUnlocked(request.zone)then
+            director.status="Target zone is locked";return false
+        end
+        if a.variables.IsUsingCannon or a.base.player:GetAttribute("UsingCannon")==true then return false end
+        if hoverManager and hover.IsEquipped(a.base.player)then
+            if clock()>=(nav.directBoardAt or 0)then nav.directBoardAt=clock()+1;hoverManager.Unequip(a.base.player)end
+            return false
+        end
+        if clock()<(nav.directAt or 0)then return false end
+        stopWalking()
+        local hit=floorAt(request.position,character)
+        local offset=Vector3.new(0,hum.HipHeight+root.Size.Y/2,0)
+        local target=hit and hit.Position+offset or request.position+offset
+        root.AssemblyLinearVelocity=Vector3.zero;root.AssemblyAngularVelocity=Vector3.zero
+        root.CFrame=CFrame.new(target)*root.CFrame.Rotation
+        nav.directAt=clock()+0.5
+        director.lastTransport={target=request.zone,method="KaitunCoordinate",started=clock(),owner=request.owner}
+        director.status="Kaitun: "..request.owner
+        return distance(root.Position,request.position)<=request.radius and math.abs(root.Position.Y-request.position.Y)<9
+    end
     walk=function(request,epoch,acrossBoundary)
+        if input and input.mode=="kaitun"then return nav.moveDirect(request,epoch)end
         local character,root,hum=body()
         local instance=a.base.instance.Get()
         if not root or not hum or not instance or root.Anchored then return false end
@@ -2260,8 +2308,8 @@ local function createNavigation(a)
         if not on and ownedBoard and hoverManager then hoverManager.Unequip(a.base.player);ownedBoard=false end
     end
     director.SetEnabled=function(on)
-        director.enabled=on==true
-        if not on then
+        director.enabled=false -- Automatic boost-zone travel is retired.
+        if not director.enabled then
             nav.recoveryNeeded=false
             director.zone=nil;director.fast=false;director.boosting=false
             nav.requests={};nav.leaseUntil=nil
@@ -2294,7 +2342,8 @@ features.EventMovementMode={default="Teleport",duy=function(mode)
     if navigation then navigation.cancel();navigation.requests={};navigation.routes={}end
 end}
 function director.SetEnabled(on)
-    director.enabled=on==true
+    director.enabled=false
+    director.zone=nil;director.fast=false;director.boosting=false
     getNavigation(automationDependencies())
 end
 function director.IsPriority()return director.zone~=nil end
@@ -2414,7 +2463,6 @@ upgradeStep=function(api)
         stopUpgrade();feature.status="Waiting for event movement";return 1
     end
     if clock()<upgradeVisit.retryAt then return 0.5 end
-    if not upgradeVisit.priority and boostZoneActive()then feature.status="Waiting for boost to finish";return 1 end
     local a=automationDependencies()
     upgradeFrontend=upgradeFrontend or(input.upgradeFrontend or require(game.ReplicatedStorage.Library.Client.ChristmasRngTreeFrontend))
     if upgradeVisit.pending then
@@ -2932,30 +2980,269 @@ local function collectStationStep()
     nextStationLoot=clock()+300
     return 1
 end
+-- [EVENT-SERVICES] Independent dialogs, ornament visits and explicitly pressed actions.
+eventServices={owner=nil,merchant={pending=false,sold=0},decor={nextAt=0},dialogClosures=0}
+do
+    local serviceApi
+    local function api()
+        if serviceApi then return serviceApi end
+        if input.serviceApi then serviceApi=input.serviceApi;return serviceApi end
+        local lib=game:GetService("ReplicatedStorage").Library
+        serviceApi={ornaments=require(lib.Client.ChristmasRngCmds.Ornaments),ornUtil=require(lib.Util.ChristmasRngOrnaments),
+            types=require(lib.Types.ChristmasRng),merchant=require(lib.Client.ChristmasRngCmds.Merchant),
+            merchantUtil=require(lib.Util.ChristmasRngMerchant),petCmds=require(lib.Client.PetCmds),
+            petItems=require(lib.Items.PetItem),tabs=require(lib.Client.TabController),damage=require(lib.Modules.RngInstanceDamage)}
+        return serviceApi
+    end
+    local function release(owner)
+        local owned=eventServices.owner==owner
+        if owned then eventServices.owner=nil end
+        if navigation then
+            navigation.requests[owner]=nil
+            if navigation.machineOwner==owner then
+                local tabs=api().tabs
+                if navigation.machineTab and tabs.Get()==navigation.machineTab then tabs.CloseTab()end
+                navigation.machineOwner,navigation.machineTab=nil,nil
+            end
+            if navigation.leaseOwner==owner then navigation.leaseUntil=nil end
+            if owned or navigation.activeOwner==owner then navigation.cancel()end
+        end
+    end
+    local function available(owner)
+        if miniGamePriority()or sledUpgrade.priority or upgradeVisit.priority or director.movementEnabled==false then return false end
+        local work=maintenanceOwner(automationDependencies())
+        return not work or work==owner
+    end
+    function eventServices.PlanPets(pets,equipped,damage,refusal)
+        local rows,maxDamage,powers={},-math.huge,{}
+        for _,pet in pairs(pets)do
+            local key=pet:StackKey()
+            if powers[key]==nil then
+                local ok,value=pcall(damage,pet,0)
+                assert(ok and type(value)=="number"and value==value and value<math.huge,"Cannot determine pet damage; conversion cancelled")
+                powers[key]=value
+            end
+            local power=powers[key]or 0
+            if power>maxDamage then maxDamage=power end
+            rows[#rows+1]={pet=pet,uid=pet:GetUID(),amount=pet:GetAmount(),power=power}
+        end
+        local result,skipped={},0
+        for _,row in ipairs(rows)do
+            if not equipped[row.uid]and row.power<maxDamage then
+                if not refusal(row.pet)then result[#result+1]=row else skipped+=row.amount end
+            end
+        end
+        table.sort(result,function(a,b)return tostring(a.uid)<tostring(b.uid)end)
+        return result,skipped,maxDamage
+    end
+    local function planPets()
+        local s=api();local equipped={}
+        for _,pet in pairs(s.petCmds.GetEquippedItems())do equipped[pet:GetUID()]=true end
+        return eventServices.PlanPets(s.petItems:All(),equipped,s.damage.Compute,s.merchantUtil.Refusal)
+    end
+    function features.PreviewPetMerchant()local rows,skipped,best=planPets();return{stacks=#rows,skipped=skipped,bestDamage=best}end
+    local function merchantStep()
+        local state=eventServices.merchant;local feature=features.EventPetMerchant
+        if not state.pending then return 1 end
+        if clock()>state.deadline then state.pending=false;release("petMerchant");feature.status="Merchant visit timed out";return 1 end
+        if not inEvent(automationDependencies())or not available("petMerchant")then feature.status="Waiting for current task";return 0.5 end
+        local s=api()
+        if state.sent then
+            local remaining=false
+            for _,row in ipairs(state.sent)do if s.petItems:Get(row.uid)then remaining=true;break end end
+            if remaining then
+                if clock()-state.sentAt<10 then feature.status="Confirming pet conversion";return 0.5 end
+                state.pending=false;state.sent=nil;release("petMerchant");feature.status="Conversion unconfirmed; press again after checking inventory";return 1
+            end
+            for _,row in ipairs(state.sent)do state.sold+=row.amount end
+            state.sent=nil
+        end
+        local rows,skipped=planPets()
+        if #rows==0 then
+            state.pending=false;release("petMerchant")
+            feature.status=("Done: %d converted; %d refused by game"):format(state.sold,skipped);return 1
+        end
+        eventServices.owner="petMerchant"
+        if not atMachine(s.merchant.MACHINE,"petMerchant")then feature.status="Going to Pet Merchant";return 0.5 end
+        local pg=automationDependencies().base.player.PlayerGui
+        local gui=pg:FindFirstChild(s.merchant.MACHINE,true)
+        local frame=gui and gui:FindFirstChild("Frame")
+        local using=frame and frame:FindFirstChild("UsingFrame")
+        local button=using and using:FindFirstChild("Ok")
+        if not button then feature.status="Waiting for merchant controls";return 0.5 end
+        local sell
+        for _,connection in ipairs(getconnections(button.Activated))do
+            if connection.Function then sell=nativeFunction(connection.Function,"sell");if sell then break end end
+        end
+        assert(sell,"Native Pet Merchant sell callback unavailable")
+        local selector
+        for _,value in ipairs(debug.getupvalues(sell))do
+            if type(value)=="table"and type(value.GetSelection)=="function"and type(value.RevertSelection)=="function"then selector=value;break end
+        end
+        assert(selector,"Native Pet Merchant selection unavailable")
+        selector:ClearSelection()
+        -- Re-read equip and damage after walking/opening the screen, immediately before submission.
+        rows=planPets();local batch={}
+        for i=1,math.min(#rows,100)do local row=rows[i];selector:RevertSelection(row.uid,row.amount);batch[#batch+1]=row end
+        if #batch==0 then return 0.5 end
+        state.sent=batch;state.sentAt=clock();feature.status="Converting selected pets"
+        sell() -- The exact callback of the native merchant button; no raw transaction protocol.
+        return 0.5
+    end
+    features.EventPetMerchant={status="Press to convert unused pets",press=function()
+        local state=eventServices.merchant
+        if state.pending then return false,"Merchant action already running"end
+        state.pending=true;state.sold=0;state.sent=nil;state.deadline=clock()+150
+        features.EventPetMerchant.status="Waiting for Pet Merchant visit"
+        setEventToggle("EventPetMerchant",true,function()
+            local ok,delay=pcall(merchantStep)
+            if not ok then
+                state.pending=false;state.sent=nil;release("petMerchant")
+                features.EventPetMerchant.status="Merchant stopped: "..tostring(delay)
+                features.EventPetMerchant.lastError=tostring(delay)
+            end
+            if not state.pending then enabled.EventPetMerchant=false end
+            return ok and delay or 1
+        end)
+        return true
+    end}
+    local function ornamentsReady(s,a,state,rebirth)
+        local need=rebirth and s.ornUtil.Need(state.Resets+1)or state.Need
+        for kind,id in ipairs(s.types.ORNAMENTS)do
+            local missing=rebirth and need or math.max(0,need-(state.Kinds[kind]or 0))
+            if amount(a,a.items.Misc(id))<missing then return false end
+        end
+        return true
+    end
+    local function decorateStep()
+        local d=eventServices.decor;local feature=features.EventAutoDecorateTree
+        if clock()<d.nextAt then return 0.5 end
+        local a=automationDependencies()
+        if not inEvent(a)or not available("decorTree")then return 1 end
+        if d.exitPosition then
+            if approach(a,d.exitPosition,"decorTree",2)or clock()>d.exitDeadline then
+                d.exitPosition=nil;release("decorTree")
+            end
+            return 0.5
+        end
+        local s=api();local data=a.save.Get();local state=s.ornUtil.Read(data and data.ChristmasRng and data.ChristmasRng.Ornaments)
+        local now=workspace:GetServerTimeNow()
+        if (state.LuckEnds or 0)>now+2 then
+            feature.status="Luck x"..tostring(s.ornUtil.Luck())..": "..math.ceil(state.LuckEnds-now).."s"
+            release("decorTree");d.nextAt=clock()+math.min(30,state.LuckEnds-now-2);return 1
+        end
+        local stage=s.ornUtil.Stage(state)
+        if stage~=2 and not ornamentsReady(s,a,state,stage==3)then
+            feature.status="Waiting for all five ornament kinds";release("decorTree");d.nextAt=clock()+10;return 1
+        end
+        eventServices.owner="decorTree"
+        d.deadline=d.deadline or clock()+120
+        if clock()>d.deadline then release("decorTree");d.deadline=nil;d.nextAt=clock()+15;feature.status="Tree visit timed out";return 1 end
+        local instance=a.base.instance.Get();local index=s.ornaments.MyTree()
+        local position=instance and index and s.ornUtil.PadPosition(instance.model,index)
+        if not position or not approach(a,position,"decorTree",2.5)then feature.status="Going to own decorated tree";return 0.5 end
+        if s.tabs.Get()and s.tabs.Get()~=s.ornaments.MACHINE then
+            dismissSledSummary()
+            if s.tabs.Get()and s.tabs.Get()~=s.ornaments.MACHINE then s.tabs.CloseTab()end
+            feature.status="Closing previous tab before tree";return 0.5
+        end
+        if stage==3 then
+            local ok,reason=s.ornaments.PressRebirth()
+            feature.status=ok and "Tree renewed"or tostring(reason);d.nextAt=clock()+(ok and 2 or 5);return 0.5
+        end
+        if not s.ornaments.MachineOpen()then
+            local open=nativeFunction(s.ornaments,"openMachine")
+            local record
+            for _,value in ipairs(debug.getupvalues(s.ornaments.MyTree))do
+                if type(value)=="table"and value[index]and type(value[index])=="table"and value[index].State then record=value[index];break end
+            end
+            if open and record then open(record)end
+            feature.status="Opening tree controls";return 0.5
+        end
+        if navigation then navigation.machineTab=s.ornaments.MACHINE;navigation.machineOwner="decorTree"end
+        if stage==1 then
+            s.ornaments.SelectAll();local ok,reason=s.ornaments.PressDecorate()
+            feature.status=ok and "Tree decorated"or tostring(reason);d.nextAt=clock()+(ok and 2 or 5)
+        else
+            local ok,reason=s.ornaments.PressClaim()
+            feature.status=ok and "Tree claimed; luck renewed"or tostring(reason)
+            if ok then
+                d.deadline=nil
+                local ground=a.chestWorld and a.chestWorld.Ground(instance.model,1)
+                local direction=ground and Vector3.new(ground.Position.X-position.X,0,ground.Position.Z-position.Z)
+                if direction and direction.Magnitude>0.1 then
+                    d.exitPosition=position+direction.Unit*12;d.exitDeadline=clock()+15
+                else release("decorTree")end
+            end
+            d.nextAt=clock()+(ok and 0.5 or 5)
+        end
+        return 0.5
+    end
+    features.EventAutoDecorateTree={default=false,duy=function(on)
+        if not on then release("decorTree");eventServices.decor.deadline=nil;eventServices.decor.exitPosition=nil end
+        setEventToggle("EventAutoDecorateTree",on,function()
+            local ok,delay=pcall(decorateStep)
+            if not ok then release("decorTree");eventServices.decor.nextAt=clock()+10;error(delay,0)end
+            return delay
+        end)
+    end}
+    function features.UseDiceOnce(name)
+        local id=assert(diceId(name),"Unknown dice")
+        if stopped then return false end
+        return useInventoryDice(automationDependencies(),id)
+    end
+    function features.StartSupportServices()
+        if jobs.__dialogs then return end
+        jobs.__dialogs=task.defer(function()
+            while not stopped do
+                local ok,closed=pcall(dismissSledSummary)
+                if ok and closed then eventServices.dialogClosures+=1 end
+                task.wait(0.5)
+            end
+            jobs.__dialogs=nil
+        end)
+    end
+    function eventServices.Stop()
+        eventServices.merchant.pending=false;eventServices.merchant.sent=nil
+        release("petMerchant");release("decorTree");serviceApi=nil
+    end
+end
+-- [EVENT-SERVICES-END]
 local function elfStep()
     local s=stationDependencies()
     local a=s.a
     if not inEvent(a) then return 3 end
-    if s.elf.FoundToday(a.base.player) then return 30 end
+    local lib=game:GetService("ReplicatedStorage").Library
+    local native=require(lib.Client.ChristmasRngCmds.Elf)
+    if native.FoundToday()or s.elf.FoundToday(a.base.player)then features.EventAutoElfToday.status="Elf already claimed today";return 30 end
     local instance=a.base.instance.Get()
     if not instance then return 3 end
-    local zone=instance:GetAttribute("ChristmasRngElfZone")
-    local spot=instance:GetAttribute("ChristmasRngElfSpot")
-    if type(zone)~="number" or not opened(a,zone) or type(spot)~="number" then return 5 end
+    local zone=native.Zone()or instance:GetAttribute(a.chestTypes.ATTR.ElfZone)
+    local spot=instance:GetAttribute(a.chestTypes.ATTR.ElfSpot)
+    if type(zone)~="number"or type(spot)~="number"then features.EventAutoElfToday.status="Waiting for today's elf to spawn";return 5 end
+    if not opened(a,zone)then features.EventAutoElfToday.status="Elf is in a locked zone";return 5 end
     local position=piecePosition(s.world.ElfSpot(instance.model,spot))
     if position and approach(a,position,"elf",8,zone) then
-        local native=require(game:GetService("ReplicatedStorage").Library.Client.ChristmasRngCmds.Elf)
         local refresh=nativeFunction(native,"refresh")
         local handler=nativeFunction(native,"onInteract")
         if refresh and handler then
             for _,value in ipairs(debug.getupvalues(refresh))do
                 if type(value)=="table"and value.Spot==spot and value.Model and value.Model.Parent then
-                    handler(instance,value.Model);break
+                    handler(instance,value.Model);features.EventAutoElfToday.status="Elf interaction sent";break
                 end
             end
         end
     end
     return 3
+end
+function stats.ReadDice()
+    if stopped then return nil end
+    local a=automationDependencies();local rows={}
+    for _,name in ipairs({"Lucky Dice","Lucky Dice II","Lucky Dice III","Mega Lucky Dice","Mega Lucky Dice II","Icey Dice","Giga Dice"})do
+        local id=diceId(name);local item=a.items.Misc(id)
+        rows[#rows+1]={id=id,name=name,icon=item:GetIcon(),amount=amount(a,item)}
+    end
+    return rows
 end
 -- [RNG-BOARD-RANKS] LeaderboardCmds is keyed by board ID, never datastore keys.
 local function eventBoardIds(config,part)
@@ -2966,8 +3253,25 @@ local function leaderboardRank(data)
     local playerData=data and data.LocalPlayer
     local value=playerData and tonumber(playerData.GlobalRank)
     if value and value>0 and value<math.huge and value%1==0 then return value end
+    local estimate=playerData and tonumber(playerData.EstimatedRank)
+    if estimate and estimate>0 then return estimate,"Estimated"end
     if value==0 then return nil,"Not ranked"end
     return nil,"Waiting for leaderboard"
+end
+local boardCatalog,boardCatalogUntil={},0
+local function discoverBoards(s)
+    if clock()<boardCatalogUntil then return boardCatalog end
+    local found={}
+    local function add(id)
+        if type(id)=="string"and(id:lower():find("christmasrng",1,true)or id:find("NightSled",1,true))then found[id]=true end
+    end
+    for id in pairs(s.contests or{})do add(id)end
+    local instance=s.a.base.instance.Get()
+    local interact=instance and instance.model:FindFirstChild("INTERACT")
+    if interact then for _,object in ipairs(interact:GetChildren())do add(object:GetAttribute("LeaderboardID"))end end
+    local result={};for id in pairs(found)do result[#result+1]=id end;table.sort(result)
+    boardCatalog=result;boardCatalogUntil=clock()+60
+    return result
 end
 local nextBoardRefresh=0
 local boardRefreshing=false
@@ -3017,6 +3321,12 @@ function stats.ReadEvent()
     out.points=data.ChristmasRng and data.ChristmasRng.Points
     local terms=s.terms.Terms(a.base.player)
     out.luck=terms and terms.Luck
+    local ids=discoverBoards(s)
+    out.boards={}
+    for _,id in ipairs(ids)do
+        local rank,status=leaderboardRank(s.boards.Get(id))
+        out.boards[#out.boards+1]={id=id,name=id,rank=rank,status=status}
+    end
     local rollBoard,luckBoard=eventBoardIds(s.boardConfig,s.part)
     out.rollBoardId,out.luckBoardId=rollBoard,luckBoard
     out.rollRank,out.rollRankStatus=leaderboardRank(rollBoard and s.boards.Get(rollBoard))
@@ -3025,7 +3335,7 @@ function stats.ReadEvent()
         nextBoardRefresh=clock()+60
         boardRefreshing=true
         task.defer(function()
-            for _,id in ipairs({rollBoard,luckBoard})do
+            for _,id in ipairs(ids)do
                 if stopped then return end
                 pcall(s.boards.RequestChunk,id,1)
             end
@@ -3077,20 +3387,12 @@ for flag,step in pairs({EventAutoOpenZone=openZoneStep,EventAutoCraftPotion=craf
             local ownWork=flag=="EventAutoCraftPotion"and "craftPotion"or flag=="EventAutoDiceTable"and "diceTable"
                 or flag=="EventAutoElfWorkshop"and "elfWorkshop"or nil
             if ownWork and work~=ownWork then
-                features[flag].status=work and "Waiting: "..work or "Pass done; waiting for speed/coin cycle"
+                features[flag].status=work and "Waiting: "..work or "Pass done; next check within 60s"
                 return 1
             end
-            local boost=machineBoostZone(a)
             if not consumable and work and flag~=machineFlags[work]then
                 if flag=="EventAutoBreakChest"then chestVisit.interrupted=true end
                 features[flag].status="Waiting: "..work;return 0.5
-            end
-            boost=boost or director.zone
-            if boost and not consumable and not ownWork
-                and flag~="EventAutoBreakChest" and flag~="EventAutoCollectStationLoot"
-                and not(flag=="EventAutoStation"and stationSelection) then
-                features[flag].status="Waiting: boost zone "..boost
-                return 0.5
             end
             if mutating then return 0.2 end
             mutating=true
@@ -3102,6 +3404,7 @@ for flag,step in pairs({EventAutoOpenZone=openZoneStep,EventAutoCraftPotion=craf
     end}
 end
 function features.Stop()
+    if eventServices then eventServices.Stop()end
     if stopUpgrade then stopUpgrade()end
     stopEventEffects()
     releaseSledUpgrade()
