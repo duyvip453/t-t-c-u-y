@@ -182,7 +182,9 @@ local nativeRollOwned=false
 local approach,atMachine,nativeButton,nativeFunction,useInventoryDice,useSpeedDice,readBoostZone
 local maintenanceOwner
 local priorityReader
-local director={enabled=true,movementEnabled=true,useHoverboard=true,zone=nil,fast=false,status="Idle",recoveries=0}
+local director={enabled=true,movementEnabled=true,useHoverboard=true,movementMode="Teleport",zone=nil,fast=false,status="Idle",recoveries=0}
+local upgradeVisit={priority=false,purchased=0,retryAt=0}
+features.UpgradeVisit=upgradeVisit
 features.ZoneDirector=director
 local navigation -- Created lazily, so loading this module never starts a worker.
 local miniGame={entering=false,nativePaused=false,retryAt=0,joined=0,completed=0}
@@ -422,6 +424,7 @@ local function nativeRollBusy(roll)
 end
 local function rollStep(api)
     finishPendingRoll(api)
+    if upgradeVisit.priority then return 0.1 end
     -- Let the last native request finish before handing over to SledDeck.
     if miniGame.entering or evilSanta.entering then rollRuntime.mode="Waiting: event entry";return 0.1 end
     if api.instance.GetInstanceID()~="ChristmasRng" then
@@ -832,11 +835,7 @@ local function progression(api,zones)
     end
     return opened,upgrades
 end
-local function upgradeStep(api)
-    -- User explicitly requested avoiding this machine because its UI stops rolls.
-    features.EventAutoUpgrade.status="Upgrade visits disabled"
-    return 10
-end
+local upgradeStep,stopUpgrade
 local function setEventToggle(flag,on,step)
     enabled[flag]=on==true
     if not on or stopped or jobs[flag] then return end
@@ -901,7 +900,10 @@ features.EventAutoPlayMiniGame={default=false,duy=function(on)
     end
     setEventToggle("EventAutoPlayMiniGame",on,miniGameStep)
 end}
-features.EventAutoUpgrade={default=false,duy=function(on)setEventToggle("EventAutoUpgrade",on,upgradeStep)end}
+features.EventAutoUpgrade={default=false,duy=function(on)
+    if not on and stopUpgrade then stopUpgrade()end
+    setEventToggle("EventAutoUpgrade",on,upgradeStep)
+end}
 features.EventAutoEvilSanta={default=false,duy=function(on)
     if not on then
         evilSanta.priority=false;evilSanta.entering=false;evilSanta.entryAt=nil;evilSanta.returning=false
@@ -1205,6 +1207,7 @@ local function startMachinePass()
 end
 maintenanceOwner=function(a)
     if sledUpgrade.priority then return "sledUpgrade"end
+    if upgradeVisit.priority and enabled.EventAutoUpgrade then return "upgrade"end
     local high=machineBoostZone(a)~=nil
     local highFinished=maintenance.highActive==true and not high
     maintenance.highActive=high
@@ -1379,9 +1382,9 @@ local function openZoneStep()
     local a=automationDependencies()
     if not inEvent(a) then return 2 end
     if not a.base.upgrades.IsLoaded() then return 2 end
-    -- Upgrade visits are disabled; do not wait forever at the retired 10-node barrier.
+    -- Zone opening remains independent of optional tree upgrade visits.
     local zone=a.zones.NextZone(function(id)return a.zoneCmds.IsUnlocked(id)end)
-    if not zone then return 3 end
+    if not zone then features.EventAutoOpenZone.status="All zones unlocked";return 3 end
     local price=a.zones.PriceForZone(zone)
     if price and a.currency.CanAfford("ChristmasRngCoins",price) then
         local instance=a.base.instance.Get()
@@ -1644,6 +1647,7 @@ local function createNavigation(a)
         return true
     end
     local function crossesUpgrade(p,q)
+        if upgradeVisit.priority then return false end
         if not avoidRegion or not avoidRegion.Parent then return false end
         local center=avoidRegion.Position
         if math.abs((p.Y+q.Y)/2-center.Y)>24 then return false end
@@ -1654,6 +1658,10 @@ local function createNavigation(a)
         return (start+delta*t).Magnitude<18
     end
     local function protectUpgrade(model)
+        if upgradeVisit.priority then
+            if avoidRegion then avoidRegion:Destroy();avoidRegion=nil;avoidModel=nil;nav.routes={}end
+            return
+        end
         if avoidRegion and avoidRegion.Parent and avoidModel==model then return end
         if avoidRegion then avoidRegion:Destroy()end
         avoidRegion=nil;avoidModel=model;nav.routes={}
@@ -1840,6 +1848,39 @@ local function createNavigation(a)
             local landing=world.YardTeleport(model,zone==0 and world.YARD_ARRIVE or world.YARD_HUB_ARRIVE)
             if not landing then director.transportError="Yard entrance is not present";return false end
             return walk({position=landing.Position,owner="Yard entrance",radius=4,zone=current},epoch,true)
+        end
+        if director.movementMode=="Walk"then
+            local arriving=current>1 and 1 or zone
+            local portal=current>1 and(world.Return(model,current)or world.Portal(model,current))or world.Portal(model,zone)
+            local part=portal and world.PortalPart(portal)
+            if not part then director.transportError="Native walk portal unavailable";return false end
+            director.status="Walking through portal to zone "..arriving
+            director.lastTransport={from=current,target=arriving,started=clock(),method="WalkPortal"}
+            local ground=world.Ground(model,arriving)
+            local direction=ground and Vector3.new(ground.Position.X-part.Position.X,0,ground.Position.Z-part.Position.Z)
+            if not direction or direction.Magnitude<0.1 then director.transportError="Portal destination ground unavailable";return false end
+            -- These are walk-through boundaries, not touch teleporters. Cross
+            -- the plane far enough to enter the actual destination zone bounds.
+            local through
+            for offset=8,128,8 do
+                local point=part.Position+direction.Unit*offset
+                if world.Inside(model,arriving,point)and(arriving~=1 or not world.Inside(model,current,point))then
+                    through=point+direction.Unit*8;break
+                end
+            end
+            if not through then director.transportError="No walk entry inside destination bounds";return false end
+            if not walk({position=through,owner="Walk portal",radius=1,zone=current},epoch,true)then return false end
+            local deadline=clock()+12
+            repeat
+                if not valid(epoch)then return false end
+                _,root=body()
+                if root and currentZone(model,root.Position)==arriving then
+                    nav.routes={};director.transportError=nil;director.lastTransport.confirmedAt=clock()
+                    return arriving==zone
+                end
+                task.wait(0.1)
+            until clock()>=deadline
+            director.transportError="Walk portal did not confirm arrival";return false
         end
         if a.variables.IsUsingCannon or a.base.player:GetAttribute("UsingCannon")then
             director.status="Waiting for native cannon teleport";return false
@@ -2246,6 +2287,12 @@ features.EventAutoMove={default=true,duy=function(on)
         director.status="Auto Move off"
     end
 end}
+features.EventMovementMode={default="Teleport",duy=function(mode)
+    if type(mode)=="table"then mode=mode[1]end
+    assert(mode=="Teleport"or mode=="Walk","Movement mode must be Teleport or Walk")
+    director.movementMode=mode
+    if navigation then navigation.cancel();navigation.requests={};navigation.routes={}end
+end}
 function director.SetEnabled(on)
     director.enabled=on==true
     getNavigation(automationDependencies())
@@ -2348,6 +2395,89 @@ useInventoryDice=function(a,id)
     end
     return false
 end
+-- [RNG-UPGRADE-VISIT] Own a bounded machine visit, then restore the native roll UI.
+local upgradeFrontend
+stopUpgrade=function()
+    if upgradeVisit.ownedUI and upgradeFrontend and upgradeFrontend.IsActive()then upgradeFrontend.Stop()end
+    local api=eventApi
+    if upgradeVisit.restoreAuto and api and api.instance.GetInstanceID()=="ChristmasRng"and api.nativeRollUI then
+        api.nativeRollUI.enableAuto(api.eggs.ChristmasRng);api.nativeRollUI.enableHiddenRolls()
+    end
+    upgradeVisit.priority=false;upgradeVisit.pending=nil;upgradeVisit.ownedUI=nil
+    upgradeVisit.restoreAuto=nil;upgradeVisit.paused=nil;upgradeVisit.exiting=nil;upgradeVisit.deadline=nil;upgradeVisit.wasActive=nil
+    upgradeVisit.exitGoal=nil;upgradeVisit.exitDeadline=nil
+    if navigation then navigation.requests.upgrade=nil;navigation.cancel()end
+end
+upgradeStep=function(api)
+    local feature=features.EventAutoUpgrade
+    if director.movementEnabled==false or miniGamePriority()or sledUpgrade.priority or api.instance.GetInstanceID()~="ChristmasRng"then
+        stopUpgrade();feature.status="Waiting for event movement";return 1
+    end
+    if clock()<upgradeVisit.retryAt then return 0.5 end
+    if not upgradeVisit.priority and boostZoneActive()then feature.status="Waiting for boost to finish";return 1 end
+    local a=automationDependencies()
+    upgradeFrontend=upgradeFrontend or(input.upgradeFrontend or require(game.ReplicatedStorage.Library.Client.ChristmasRngTreeFrontend))
+    if upgradeVisit.pending then
+        if api.upgrades.IsUnlocked(upgradeVisit.pending)then upgradeVisit.purchased+=1;upgradeVisit.pending=nil
+        elseif clock()-upgradeVisit.sentAt<8 then feature.status="Confirming upgrade";return 0.2
+        else stopUpgrade();upgradeVisit.retryAt=clock()+10;feature.status="Upgrade confirmation timed out";return 1 end
+    end
+    local selected,price
+    for id,node in pairs(api.tree.All())do
+        if not node.Root and not api.upgrades.IsUnlocked(id)and api.upgrades.IsUnlockable(id)and api.upgrades.CanAfford(id)then
+            local cost=api.upgrades.Price(id)
+            if not price or cost<price then selected,price=node,cost end
+        end
+    end
+    local machine
+    for _,value in ipairs(a.machines.GetAll("ChristmasRngTree"))do if value.ParentID=="ChristmasRng"then machine=value;break end end
+    if not machine then stopUpgrade();feature.status="Upgrade machine unavailable";return 2 end
+    if not selected and not upgradeVisit.priority then
+        feature.status=api.upgrades.GetTotal and api.upgrades.GetUnlockedCount()>=api.upgrades.GetTotal()and "All upgrades owned"or "No affordable upgrade"
+        return 2
+    end
+    local position=machine.Pad and machine.Pad.padPosition or machine.Position
+    if not selected or upgradeVisit.deadline and clock()>upgradeVisit.deadline then upgradeVisit.exiting=true end
+    if not upgradeVisit.priority then
+        upgradeVisit.restoreAuto=(api.save.Get()or{}).RngAutoRolling==true
+        upgradeVisit.wasActive=upgradeFrontend.IsActive()
+    end
+    if upgradeFrontend.IsActive()and not upgradeVisit.wasActive then upgradeVisit.ownedUI=true end
+    upgradeVisit.priority=true;upgradeVisit.deadline=upgradeVisit.deadline or clock()+120
+    if upgradeVisit.exiting then
+        upgradeVisit.exitDeadline=upgradeVisit.exitDeadline or clock()+30
+        if clock()>upgradeVisit.exitDeadline then stopUpgrade();upgradeVisit.retryAt=clock()+20;feature.status="Exit route blocked; retry later";return 1 end
+        if upgradeVisit.ownedUI and upgradeFrontend.IsActive()then upgradeFrontend.Stop()end
+        local root=a.base.player.Character and a.base.player.Character:FindFirstChild("HumanoidRootPart")
+        if not root then stopUpgrade();return 1 end
+        local away=Vector3.new(root.Position.X-position.X,0,root.Position.Z-position.Z)
+        if not upgradeVisit.exitGoal then upgradeVisit.exitGoal=position+(away.Magnitude>0.1 and away.Unit or Vector3.new(0,0,1))*22 end
+        if approach(a,upgradeVisit.exitGoal,"upgrade",3,1)then
+            stopUpgrade();upgradeVisit.exitGoal=nil;upgradeVisit.retryAt=clock()+10;feature.status="Upgrade pass complete; rolls restored"
+        end
+        return 0.3
+    end
+    if not approach(a,position,"upgrade",2.5,1)then feature.status="Going to Upgrade machine";return 0.3 end
+    if not upgradeVisit.paused then
+        if releaseRollOwner then releaseRollOwner()end
+        api.nativeRollUI.disableAuto();upgradeVisit.paused=true
+    end
+    if pendingRoll or ownRollEvent or nativeRollBusy(api.roll)or api.roll.IsRevealing()or api.roll.IsRollingHidden()or api.roll.IsStoppingHiddenRoll()then
+        feature.status="Waiting for current roll";return 0.1
+    end
+    if not upgradeFrontend.IsActive()then
+        if not a.machines.CanUse("ChristmasRngTree")then return 0.5 end
+        if not upgradeFrontend.Show()then feature.status="Opening upgrade UI";return 0.3 end
+        upgradeVisit.ownedUI=true
+    end
+    local view=upgradeFrontend.Singleton
+    if not view or type(view.AttemptPurchase)~="function"then feature.status="Waiting for upgrade controls";return 0.3 end
+    view:AttemptPurchase(selected)
+    if view.PendingTap==selected.NodeId and not api.upgrades.IsUnlocked(selected.NodeId)then view:AttemptPurchase(selected)end
+    upgradeVisit.pending=selected.NodeId;upgradeVisit.sentAt=clock()
+    feature.status="Buying "..tostring(selected.DisplayName);return 0.2
+end
+-- [RNG-UPGRADE-VISIT-END]
 local nextIceAttempt=0
 useSpeedDice=function()
     if not enabled.EventAutoUseDice or not miniGamePlaying()or clock()<nextIceAttempt then return end
@@ -2972,6 +3102,7 @@ for flag,step in pairs({EventAutoOpenZone=openZoneStep,EventAutoCraftPotion=craf
     end}
 end
 function features.Stop()
+    if stopUpgrade then stopUpgrade()end
     stopEventEffects()
     releaseSledUpgrade()
     stopSantaWalk();restoreSantaAuto()

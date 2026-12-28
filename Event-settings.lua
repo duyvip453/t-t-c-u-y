@@ -2,7 +2,7 @@
 -- Bản GitHub cần đủ UI.lua / event.lua / setting.lua mới cùng phiên bản.
 getgenv().DuyDuyConfig = {
     mode = "normal", -- normal / kaitun
-    controls = { MiniGamePercent = 100 }, -- 0 = mức1; 100 = mức cao nhất đã mở
+    controls = { MovementMode = "Teleport", MiniGamePercent = 100 }, -- Teleport / Walk; 0 = mức1, 100 = mức cao nhất đã mở
 
     toggles = {
         AutoMove = true, -- tắt để ngừng toàn bộ di chuyển của script và tự đi
@@ -20,7 +20,7 @@ getgenv().DuyDuyConfig = {
         AutoSledUpgrade = false, -- đi máy Sled Upgrades ở hub giữa các lượt; nhường Santa/lượt đang chạy
         AutoEvilSanta = false, -- chờ Santa mở, native entry rồi đi bộ/tap/gửi pet; cần AutoMove
 
-        AutoUpgrade = false, -- tránh máy upgrade vì mở bảng sẽ ngắt roll
+        AutoUpgrade = false, -- tới máy, mua nâng cấp đủ tiền rồi đóng bảng và phục hồi roll
         AutoOpenZone = false,
         AutoBreakChest = false, -- đi bộ tới chest, ghé loot station một lần mỗi chuyến; chỉ zone đã mở
         AutoBuyDice = false, -- giữ Auto Dice Buy gốc bật; không tới merchant/mua từng món

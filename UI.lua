@@ -978,6 +978,22 @@ local function createRulesInput(id,caption,key)
     registered[#registered+1]=id
 
 end
+local function createMovementMode()
+    local id="EventMovementMode"
+    local slot=group(list,id,0,0,338,60);slot.LayoutOrder=#list:GetChildren()
+    local button=Instance.new("TextButton");button.Size=UDim2.new(1,-8,1,-8);button.Position=UDim2.fromOffset(4,4)
+    button.TextSize=19;button.Parent=slot
+    local control={value={"Teleport"},options={"Teleport","Walk"},multiSelect=false}
+    function control:Set(value)
+        local mode=type(value)=="table"and value[1]or value
+        assert(table.find(self.options,mode),"Movement mode must be Teleport or Walk")
+        self.value={mode};button.Text="Movement: "..mode
+    end
+    control:Set("Teleport")
+    registry:Register(id,"dropdown",control,function(value)features.EventMovementMode.duy(value)end,{name="Movement",tab="Functions"})
+    registry:Alias("MovementMode",id);registered[#registered+1]=id
+    connections[#connections+1]=button.Activated:Connect(function()registry:Set(id,control.value[1]=="Teleport"and "Walk"or "Teleport")end)
+end
 local function registerBackground(id,feature)
  if id=="AutoPeppermintSpeed"then
   createToggle(id,"Auto Boost Zones")
@@ -1074,6 +1090,7 @@ end
 -- BACKGROUND: không có nút; tải độc lập từ repo này.
 configureBackground(registerBackground)
 registry:Alias("AutoBoostZones","AutoPeppermintSpeed")
+createMovementMode()
 createRulesInput("EventCraftPotionRules","Craft potion rules (JSON)","craftPotions")
 createRulesInput("EventUsePotionRules","Use potion rules (JSON)","usePotions")
 createRulesInput("EventUseDiceRules","Use dice rules (JSON)","useDice")
