@@ -214,6 +214,24 @@ end)()
 local http = game:GetService("HttpService")
 local players = game:GetService("Players")
 local player = players.LocalPlayer
+-- Queued code can run before Roblox has replicated Library after a teleport.
+do
+    local deadline=os.clock()+90
+    local ready=false
+    repeat
+        player=players.LocalPlayer
+        local library=game:GetService("ReplicatedStorage"):FindFirstChild("Library")
+        local client=library and library:FindFirstChild("Client")
+        if game:IsLoaded()and player and client and client:FindFirstChild("Save")
+            and client:FindFirstChild("InstancingCmds")and library:FindFirstChild("Directory")
+            and library:FindFirstChild("Items")and library:FindFirstChild("Types")and library:FindFirstChild("Util")then
+            local ok,data=pcall(function()return require(client.Save).Get()end)
+            ready=ok and data~=nil
+        end
+        if not ready then task.wait(.25)end
+    until ready or os.clock()>=deadline
+    assert(ready,"Game data did not become ready within 90 seconds; run the loader again")
+end
 -- [UI-03] LOAD MODULES — chỉ tải/biên dịch file, không kiểm marker/phiên bản.
 -- Tải đủ hai module trước khi dừng phiên cũ hoặc khởi tạo chức năng mới.
 local resolvedModuleBase
