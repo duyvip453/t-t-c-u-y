@@ -2130,11 +2130,12 @@ local function createNavigation(a)
                 stopWalking();director.status="Holding boost; no safe in-zone route"
                 return false
             end
-            director.status="No safe walk route"
+            director.status="No safe walk route; retrying locally"
             if nav.failedOwner~=request.owner then nav.failedOwner=request.owner;nav.failedAt=clock()end
-            if clock()-(nav.failedAt or clock())>=7 then
-                director.recoveries+=1;recover(epoch);nav.failedAt=clock()
-            end
+            -- A rejected navmesh endpoint is not evidence the character is
+            -- stuck. Re-entering the same zone cannot make it walkable.
+            nav.routes[request.owner]=nil
+            task.wait(.5)
             return false
         end
         nav.failedOwner,nav.failedAt=nil,nil
@@ -3462,10 +3463,10 @@ do
     local cycle={phase="free",index=1,completed=0,history={}}
     features.TaskCycle=cycle
     local order={"EventAutoDecorateTree","EventAutoElfToday","EventAutoOpenZone","EventAutoUpgrade",
-        "EventAutoSledUpgrade","EventAutoStation","EventAutoCraftPotion","EventAutoDiceTable",
+        "EventAutoSledUpgrade","EventAutoCraftPotion","EventAutoDiceTable",
         "EventAutoElfWorkshop","EventAutoBreakChest","EventAutoEvilSanta"}
     local owners={EventAutoDecorateTree="decorTree",EventAutoElfToday="elf",EventAutoOpenZone="openZone",
-        EventAutoUpgrade="upgrade",EventAutoSledUpgrade="sledUpgrade",EventAutoStation="station",
+        EventAutoUpgrade="upgrade",EventAutoSledUpgrade="sledUpgrade",
         EventAutoCraftPotion="craftPotion",EventAutoDiceTable="diceTable",EventAutoElfWorkshop="elfWorkshop",
         EventAutoBreakChest="chest",EventAutoEvilSanta="evilSanta"}
     local function cleanup(flag)
@@ -3630,6 +3631,11 @@ for flag,step in pairs({EventAutoOpenZone=openZoneStep,EventAutoCraftPotion=craf
             lootZone=2
         end
         setEventToggle(flag,on,function()
+            if flag=="EventAutoStation"or flag=="EventAutoCollectStationLoot"then
+                if stationWork.active or stationSelection then cancelStationSelection()end
+                features[flag].status="Station loot follows Auto Chest; no separate station trip"
+                return 5
+            end
             -- Consumables own independent workers: no movement/task/weather lease.
             if flag=="EventAutoUsePotion"or flag=="EventAutoUseDice"then return step()end
             if miniGamePriority()then

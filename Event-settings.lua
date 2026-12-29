@@ -39,7 +39,7 @@ getgenv().DuyDuyConfig = {
         AutoOpenZone = false,
         AutoBreakChest = false, -- đi bộ tới chest, ghé loot station một lần mỗi chuyến; chỉ zone đã mở
         AutoBuyDice = false, -- giữ Auto Dice Buy gốc bật; không tới merchant/mua từng món
-        AutoStation = false,
+        -- Station loot tự ghé khi AutoBreakChest có chest; không có chuyến station riêng.
         AutoElfToday = false,
 
         FarmAutoTap = false,

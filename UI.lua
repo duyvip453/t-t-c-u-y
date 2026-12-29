@@ -26,6 +26,7 @@ assert(playMode=="normal" or playMode=="kaitun","mode must be normal or kaitun")
 launchConfig.mode=playMode
 -- [UI-RETIRED] Chỉ nhận diện tên cũ để launcher không lỗi; không đăng ký hay chạy chúng.
 local retiredControls = {
+    EventAutoStation=true,AutoStation=true,
     AutoBoostZones=true,AutoPeppermintSpeed=true,EventAutoBoostZones=true,
     EventAutoCollectStationLoot=true,AutoCollectStationLoot=true,
     AutoFarm=true,
@@ -1256,7 +1257,6 @@ local eventControls = {
     {id="EventAutoSledUpgrade",name="Auto Sled Upgrades"},
     {id="EventAutoPlayMiniGame",name="Auto Play Mini Game"},
     {id="EventAutoEvilSanta",name="Auto Evil Santa"},
-    {id="EventAutoStation",name="Auto Station"},
     {id="EventAutoDecorateTree",name="Auto Decorated Tree"},
     {id="EventAutoElfToday",name="Auto Elf Today"},
 }
