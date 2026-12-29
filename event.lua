@@ -1075,6 +1075,8 @@ local automation={craftPotions={},usePotions={},useDice={},diceTable={}}
 local maintenance={pending={},initial=true,active=false,potionSeen={}}
 local craftRuleCursor=1
 local diceRuleCursor=1
+local diceCraftPending
+local dicePassNotes={}
 features.Maintenance=maintenance
 local automationApi
 local function diceId(name)
@@ -1154,6 +1156,7 @@ function features.ConfigureAutomation(value)
         end
     end
     automation=clean
+    diceCraftPending=nil;table.clear(dicePassNotes)
     maintenance.pending={};maintenance.initial=true;maintenance.active=false;maintenance.potionSeen={};maintenance.owner=nil;craftRuleCursor=1;diceRuleCursor=1
 end
 local function automationDependencies()
@@ -1235,6 +1238,7 @@ end
 local function startMachinePass()
     maintenance.pending={};maintenance.owner=nil
     maintenance.potionSeen={};craftRuleCursor=1;diceRuleCursor=1
+    diceCraftPending=nil;table.clear(dicePassNotes)
     for _,owner in ipairs({"craftPotion","diceTable"})do
         local rules=owner=="craftPotion"and automation.craftPotions or automation.diceTable
         if enabled[machineFlags[owner]]and #rules>0 then maintenance.pending[owner]=true end
@@ -1274,7 +1278,8 @@ end
 function features.GetMachinePassState()
     return {pending=table.clone(maintenance.pending),potionSeen=table.clone(maintenance.potionSeen),nextPassAt=maintenance.nextPassAt,
         active=maintenance.active,initial=maintenance.initial,highActive=maintenance.highActive,
-        owner=maintenance.owner,craftCursor=craftRuleCursor,diceCursor=diceRuleCursor}
+        owner=maintenance.owner,craftCursor=craftRuleCursor,diceCursor=diceRuleCursor,
+        dicePending=diceCraftPending and table.clone(diceCraftPending),diceNotes=table.clone(dicePassNotes)}
 end
 function features.RestoreMachinePassState(value)
     assert(type(value)=="table","Machine pass state must be a table")
@@ -1290,6 +1295,12 @@ function features.RestoreMachinePassState(value)
     maintenance.owner=maintenance.pending[value.owner]and value.owner or nil
     craftRuleCursor=math.clamp(math.floor(tonumber(value.craftCursor)or 1),1,#automation.craftPotions+1)
     diceRuleCursor=math.clamp(math.floor(tonumber(value.diceCursor)or 1),1,#automation.diceTable+1)
+    diceCraftPending=nil;dicePassNotes=table.clone(value.diceNotes or{})
+    local p=value.dicePending
+    if type(p)=="table"and type(p.index)=="number"and automation.diceTable[p.index]
+        and automation.diceTable[p.index].id==p.id and type(p.before)=="number"and type(p.at)=="number"then
+        diceCraftPending=table.clone(p)
+    end
 end
 -- [RNG-ELF-WORKSHOP] Exact IDs from Types.ChristmasRng.DICE, never substring matching.
 local workshopPriority={"Fire","LD1","LD3","Mega2","Mega1","LD2"}
@@ -1502,13 +1513,26 @@ local function diceTableStep()
     local a=automationDependencies()
     if not inEvent(a) then return 2 end
     if director.movementEnabled==false then return 0.5 end
-    features.EventAutoDiceTable.status=#automation.diceTable==0 and "No dice recipes configured"or "Checking recipes"
+    local feature=features.EventAutoDiceTable
+    if diceCraftPending then
+        local p=diceCraftPending
+        if amount(a,a.items.Misc(p.id))>p.before then
+            diceRuleCursor=p.index+1;diceCraftPending=nil
+            feature.status="Craft confirmed: "..p.id
+            return .2
+        end
+        if clock()-p.at<10 then feature.status="Confirming dice: "..p.id;return .5 end
+        dicePassNotes[#dicePassNotes+1]=p.id..": response unconfirmed"
+        diceRuleCursor=p.index+1;diceCraftPending=nil
+    end
+    feature.status=#automation.diceTable==0 and "No dice recipes configured"or "Checking recipes"
     for ruleIndex=diceRuleCursor,#automation.diceTable do
         local rule=automation.diceTable[ruleIndex]
-        if rule.enabled~=false and a.diceTypes.RecipeReady(rule.id) then
+        local recipe=rule.enabled~=false and a.diceTypes.RecipeReady(rule.id)and a.diceTypes.Recipes[rule.id]
+        if recipe and #recipe>0 then
             local limit=rule.amount==0 and a.diceTypes.MAX_AMOUNT or (rule.amount or 1)
             local n=math.min(limit,a.dice.ComputeMaxCraftable(rule.id),a.diceTypes.MAX_AMOUNT)
-            for _,ingredient in ipairs(a.diceTypes.Recipes[rule.id]) do
+            for _,ingredient in ipairs(recipe) do
                 local reserve=0
                 if ingredient.Class.Name=="Misc" then
                     for _,other in ipairs(automation.diceTable) do
@@ -1523,14 +1547,25 @@ local function diceTableStep()
             if n>=1 then
                 if not atMachine("ChristmasRngDiceTable","diceTable")then return 0.5 end
                 if director.movementEnabled==false then return 0.5 end
-                require(game:GetService("ReplicatedStorage").Library.Client.ChristmasRngCmds.DiceTable).Craft(rule.id,n)
-                diceRuleCursor=ruleIndex+1
-                return 2
+                diceCraftPending={id=rule.id,index=ruleIndex,before=amount(a,a.items.Misc(rule.id)),at=clock()}
+                local ok,problem=pcall(function()
+                    require(game:GetService("ReplicatedStorage").Library.Client.ChristmasRngCmds.DiceTable).Craft(rule.id,n)
+                end)
+                if not ok then
+                    diceCraftPending=nil;diceRuleCursor=ruleIndex+1
+                    dicePassNotes[#dicePassNotes+1]=rule.id..": "..tostring(problem)
+                end
+                feature.status=ok and "Confirming dice: "..rule.id or "Dice craft failed: "..tostring(problem)
+                return .5
             end
+            dicePassNotes[#dicePassNotes+1]=rule.id..": insufficient ingredients after keep"
+        elseif rule.enabled~=false then
+            dicePassNotes[#dicePassNotes+1]=rule.id..": recipe unavailable"
         end
+        diceRuleCursor=ruleIndex+1
     end
     finishMachineWork(a,"diceTable")
-    features.EventAutoDiceTable.status="Dice pass complete"
+    feature.status=#dicePassNotes>0 and "Dice pass complete; "..table.concat(dicePassNotes,"; ")or "Dice pass complete"
     return 2
 end
 local craftUIHelpers
@@ -2787,7 +2822,7 @@ local function chestStep()
         local position=candidate.position or candidate.model:GetPivot().Position
         if not director.zone and a.chestWorld.InsideYard(currentInstance.model,position)then return 0 end
         for zone=1,#a.chestTypes.ZONES do
-            if (zone==1 or a.zoneCmds.IsUnlocked(zone))and(not director.zone or director.zone==zone)
+            if zone~=5 and (zone==1 or a.zoneCmds.IsUnlocked(zone))and(not director.zone or director.zone==zone)
                 and a.chestWorld.Inside(currentInstance.model,zone,position)then return zone end
         end
     end
@@ -3455,6 +3490,7 @@ do
         if cycle.flag then cleanup(cycle.flag)end
         cycle.phase=enabled.EventAutoPlayMiniGame and "play"or "free"
         cycle.flag=nil;cycle.queue=nil;cycle.at=nil;cycle.index=1
+        cycle.playAt=clock()
     end
     function cycle.Begin()
         cycle.phase="work";cycle.index=1;cycle.flag=nil;cycle.at=nil;cycle.queue={}
@@ -3478,7 +3514,18 @@ do
         if not enabled.EventAutoPlayMiniGame then
             if cycle.phase~="free"then cycle.Reset()end;return
         end
-        if cycle.phase=="free"then cycle.phase="play"end
+        if cycle.phase=="free"then cycle.phase="play";cycle.playAt=clock()end
+        if cycle.phase=="play"then
+            cycle.playAt=cycle.playAt or clock()
+            -- A locked/busy entry (including a roll that never releases) must
+            -- not starve all idle machine work until a round eventually starts.
+            if clock()-cycle.playAt>=45 and not miniGame.inside
+                and(not miniGame.entryAt or clock()-miniGame.entryAt>=30)
+                and eventDependencies().instance.GetInstanceID()=="ChristmasRng"then
+                cycle.Begin()
+                features.EventAutoPlayMiniGame.status="Mini entry deferred; doing idle tasks"
+            end
+        end
         if cycle.phase~="work"then return end
         if cycle.flag and not enabled[cycle.flag]then cycle.Finish("disabled")end
         if cycle.flag and(clock()-(cycle.at or clock())> (cycle.flag=="EventAutoElfWorkshop"and 600 or 180))then
@@ -3487,7 +3534,7 @@ do
         end
         while not cycle.flag do
             local flag=cycle.queue and cycle.queue[cycle.index]
-            if not flag then cycle.phase="play";cycle.completed+=1;return end
+            if not flag then cycle.phase="play";cycle.playAt=clock();cycle.completed+=1;return end
             if enabled[flag]then cycle.flag=flag;cycle.at=clock();break end
             cycle.index+=1
         end
